@@ -821,7 +821,11 @@ class PrinterStudioApp:
             return
         try:
             reset = self._parsed_reset()
-            plan = create_plan(snapshot, reset)
+            plan = create_plan(
+                snapshot,
+                reset,
+                optimization_mode=self.settings.printer_optimization,
+            )
         except (TypeError, ValueError) as error:
             self.current_plan = None
             self._clear_plan_display(invalid=True)
@@ -1052,6 +1056,7 @@ class PrinterStudioApp:
         )
         if chosen is None:
             return self.settings
+        previous_optimization = self.settings.printer_optimization
         try:
             self.settings = save_settings(chosen)
         except OSError as error:
@@ -1066,7 +1071,14 @@ class PrinterStudioApp:
                 self.canvas.clear_selection(clear_clipboard=False)
             else:
                 self.canvas.set_selection_visible(False)
-        self.state_var.set("Settings saved")
+        if self.settings.printer_optimization != previous_optimization:
+            if self._plan_after_id is not None:
+                self.root.after_cancel(self._plan_after_id)
+                self._plan_after_id = None
+            self._refresh_plan()
+            self.state_var.set("Settings saved — printer plan updated")
+        else:
+            self.state_var.set("Settings saved")
         return self.settings
 
     def _open_text_settings(self, master: tk.Misc) -> AppSettings:
@@ -1505,6 +1517,8 @@ class PrinterStudioApp:
                 "Delete: delete the selection in Selector\n\n"
                 "Ctrl+T: type text and prepare it for Selector paste\n"
                 "Text Settings: font plus letter, space, and line gaps\n"
+                "Printer Settings: full optimization is the default and "
+                "legacy mode stays available\n"
                 "Ctrl+Z in Text-opened Settings: return to the text draft\n"
                 "F: Fit drawing\n"
                 "Ctrl+Enter: Generate printer code\n"

@@ -10,7 +10,14 @@ from test_support import SOURCE_ROOT  # noqa: F401
 from cmmm_printer_studio.app import PrinterStudioApp
 from cmmm_printer_studio.canvas_view import SelectionClipboard
 from cmmm_printer_studio.model import Bounds, PixelCommand
-from cmmm_printer_studio.settings import AppSettings
+from cmmm_printer_studio.printer import (
+    PRINTER_OPTIMIZATION_FULL,
+    PRINTER_OPTIMIZATION_LEGACY,
+)
+from cmmm_printer_studio.settings import (
+    PRINTER_OPTIMIZATION_OPTIONS,
+    AppSettings,
+)
 from cmmm_printer_studio.text_dialogs import SettingsDialog, TextEntryDialog
 from cmmm_printer_studio.text_tools import FONT_NAMES, render_text
 
@@ -117,6 +124,15 @@ class TextUiTests(unittest.TestCase):
             "Text",
         )
         self.assertEqual(tuple(dialog.font_box["values"]), FONT_NAMES)
+        optimization_names = dict(PRINTER_OPTIMIZATION_OPTIONS)
+        self.assertEqual(
+            tuple(dialog.printer_optimization_box["values"]),
+            tuple(optimization_names.values()),
+        )
+        self.assertEqual(
+            dialog.printer_optimization_var.get(),
+            optimization_names[PRINTER_OPTIMIZATION_FULL],
+        )
         self.assertGreaterEqual(len(dialog.font_box["values"]), 3)
         self.assertEqual(len(dialog.text_spacing_spinboxes), 3)
         self.assertTrue(dialog.bind("<Control-z>"))
@@ -139,7 +155,15 @@ class TextUiTests(unittest.TestCase):
         self.assertEqual(normal._return_to_text(), "break")
         self.assertFalse(normal.returned_to_text)
         self.assertTrue(normal.winfo_exists())
-        normal.destroy()
+        normal.printer_optimization_var.set(
+            optimization_names[PRINTER_OPTIMIZATION_LEGACY]
+        )
+        normal._accept()
+        assert normal.result is not None
+        self.assertEqual(
+            normal.result.printer_optimization,
+            PRINTER_OPTIMIZATION_LEGACY,
+        )
 
     def test_text_settings_callback_preserves_draft_and_restores_editor(
         self,

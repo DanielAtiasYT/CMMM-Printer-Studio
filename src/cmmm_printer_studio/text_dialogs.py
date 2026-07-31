@@ -5,6 +5,7 @@ from collections.abc import Callable
 from tkinter import messagebox, ttk
 
 from .settings import (
+    PRINTER_OPTIMIZATION_OPTIONS,
     SELECTION_CLEAR,
     SELECTION_KEEP_HIDDEN,
     SUPPORTED_OUTPUT_FORMATS,
@@ -28,6 +29,10 @@ MUTED = "#98A6B5"
 CYAN = "#54D8FF"
 YELLOW = "#FFD84A"
 GREEN = "#79E39B"
+PRINTER_OPTIMIZATION_LABELS = dict(PRINTER_OPTIMIZATION_OPTIONS)
+PRINTER_OPTIMIZATION_IDS = {
+    label: mode for mode, label in PRINTER_OPTIMIZATION_OPTIONS
+}
 
 
 class SettingsDialog(tk.Toplevel):
@@ -54,6 +59,11 @@ class SettingsDialog(tk.Toplevel):
 
         current = settings.validated()
         self.output_format_var = tk.StringVar(value=current.output_format)
+        self.printer_optimization_var = tk.StringVar(
+            value=PRINTER_OPTIMIZATION_LABELS[
+                current.printer_optimization
+            ]
+        )
         self.selection_var = tk.StringVar(value=current.selection_when_pen)
         self.pan_pixels_var = tk.StringVar(value=str(current.pan_pixels))
         self.fast_multiplier_var = tk.StringVar(
@@ -166,6 +176,21 @@ class SettingsDialog(tk.Toplevel):
         self._help(
             body,
             "V3 is the proven printer level format and remains the default.",
+        )
+
+        self._label(body, "Printer optimization")
+        self.printer_optimization_box = ttk.Combobox(
+            body,
+            textvariable=self.printer_optimization_var,
+            values=tuple(PRINTER_OPTIMIZATION_IDS),
+            state="readonly",
+            width=32,
+        )
+        self.printer_optimization_box.pack(fill="x", pady=(4, 3))
+        self._help(
+            body,
+            "Full optimizations uses the new compact bottom and removes "
+            "whole empty structures. Legacy keeps the original printer.",
         )
 
         self._label(body, "When switching from Selector to Pen")
@@ -364,6 +389,9 @@ class SettingsDialog(tk.Toplevel):
         try:
             settings = AppSettings(
                 output_format=self.output_format_var.get(),
+                printer_optimization=PRINTER_OPTIMIZATION_IDS[
+                    self.printer_optimization_var.get()
+                ],
                 selection_when_pen=self.selection_var.get(),
                 pan_pixels=int(self.pan_pixels_var.get()),
                 fast_pan_multiplier=int(self.fast_multiplier_var.get()),
@@ -372,7 +400,7 @@ class SettingsDialog(tk.Toplevel):
                 text_word_spacing=int(self.word_spacing_var.get()),
                 text_line_spacing=int(self.line_spacing_var.get()),
             ).validated()
-        except (TypeError, ValueError, TextRenderError):
+        except (KeyError, TypeError, ValueError, TextRenderError):
             messagebox.showerror(
                 "Invalid settings",
                 "Movement and text spacing values must be whole numbers.",

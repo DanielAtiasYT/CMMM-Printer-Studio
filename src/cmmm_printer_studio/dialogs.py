@@ -6,6 +6,7 @@ from tkinter import messagebox, ttk
 from . import __version__
 from .printer import GeneratedLevel, PrinterPlan
 from .settings import (
+    PRINTER_OPTIMIZATION_OPTIONS,
     SELECTION_CLEAR,
     SELECTION_KEEP_HIDDEN,
     SUPPORTED_OUTPUT_FORMATS,
@@ -514,16 +515,25 @@ class NerdInfoDialog(tk.Toplevel):
     @staticmethod
     def _overview_text(plan: PrinterPlan) -> str:
         snapshot = plan.snapshot
+        optimization_names = dict(PRINTER_OPTIMIZATION_OPTIONS)
         lines = (
             ("Drawing size", f"{plan.drawing_width:,} × {plan.drawing_height:,}"),
             ("Drawn pixels", f"{snapshot.pixel_count:,}"),
             ("Reset blocks", f"{plan.reset_blocks:,}"),
+            (
+                "Optimization",
+                optimization_names[plan.optimization_mode],
+            ),
             ("Logical period", f"{plan.logical_period:,}"),
             ("Storage period", f"{plan.storage_period:,}"),
             ("Storage copies", f"{plan.storage_copies:,}"),
             ("Capacity per side", f"{plan.side_capacity:,}"),
-            ("Piles", f"{plan.pile_count:,}"),
+            ("Active piles", f"{plan.pile_count:,}"),
             ("Pillars", f"{plan.pillar_count:,}"),
+            (
+                "Skipped empty structures",
+                f"{plan.skipped_structure_count:,}",
+            ),
             ("Alignment stages", f"{plan.decoder_stages:,}"),
             ("Generated level", f"{plan.world_width:,} × {plan.world_height:,}"),
             (
