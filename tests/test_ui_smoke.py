@@ -12,7 +12,12 @@ from cmmm_printer_studio.app import APP_NAME, PrinterStudioApp
 from cmmm_printer_studio.canvas_view import SelectionClipboard
 from cmmm_printer_studio.dialogs import NerdInfoDialog, OversizeDialog
 from cmmm_printer_studio.model import Bounds, PixelCommand
-from cmmm_printer_studio.printer import create_plan, generate_level
+from cmmm_printer_studio.printer import (
+    PRINTER_OPTIMIZATION_FULL,
+    PRINTER_OPTIMIZATION_LEGACY,
+    create_plan,
+    generate_level,
+)
 from cmmm_printer_studio.settings import (
     SELECTION_KEEP_HIDDEN,
     AppSettings,
@@ -984,6 +989,73 @@ class TkSmokeTests(unittest.TestCase):
         self.assertIsNotNone(app.current_plan)
         self.assertNotIn("whole number", app.state_var.get())
 
+    def test_printer_optimization_setting_changes_the_live_plan(self) -> None:
+        app = self.make_app(
+            AppSettings(
+                printer_optimization=PRINTER_OPTIMIZATION_LEGACY,
+            )
+        )
+        self.add_pixels(app, {(0, 0), (0, 2)})
+        app._refresh_plan()
+        assert app.current_plan is not None
+        legacy_fingerprint = app.current_plan.fingerprint
+        self.assertEqual(
+            app.current_plan.optimization_mode,
+            PRINTER_OPTIMIZATION_LEGACY,
+        )
+        self.assertEqual(app.current_plan.pile_count, 3)
+
+        app.settings = AppSettings(
+            printer_optimization=PRINTER_OPTIMIZATION_FULL,
+        )
+        app._refresh_plan()
+        assert app.current_plan is not None
+        self.assertEqual(
+            app.current_plan.optimization_mode,
+            PRINTER_OPTIMIZATION_FULL,
+        )
+        self.assertEqual(app.current_plan.structure_rows, (0, 2))
+        self.assertEqual(app.current_plan.pile_count, 2)
+        self.assertNotEqual(app.current_plan.fingerprint, legacy_fingerprint)
+
+    def test_saving_optimization_immediately_invalidates_old_code(self) -> None:
+        legacy = AppSettings(
+            printer_optimization=PRINTER_OPTIMIZATION_LEGACY,
+        )
+        app = self.make_app(legacy)
+        self.add_pixels(app, {(0, 0), (0, 2)})
+        app._refresh_plan()
+        assert app.current_plan is not None
+        app.generated = generate_level(app.current_plan)
+        app._update_action_states()
+        self.assertEqual(str(app.copy_button["state"]), "normal")
+
+        full = AppSettings(
+            printer_optimization=PRINTER_OPTIMIZATION_FULL,
+        )
+        with (
+            patch(
+                "cmmm_printer_studio.app.SettingsDialog.ask",
+                return_value=full,
+            ),
+            patch(
+                "cmmm_printer_studio.app.save_settings",
+                return_value=full,
+            ),
+        ):
+            app.show_settings()
+
+        self.assertIsNone(app.generated)
+        assert app.current_plan is not None
+        self.assertEqual(
+            app.current_plan.optimization_mode,
+            PRINTER_OPTIMIZATION_FULL,
+        )
+        self.assertEqual(app.current_plan.structure_rows, (0, 2))
+        self.assertEqual(str(app.copy_button["state"]), "disabled")
+        self.assertEqual(str(app.generate_button["state"]), "normal")
+        self.assertIn("plan updated", app.state_var.get())
+
     def test_oversize_warning_is_deferred_until_generate(self) -> None:
         app = self.make_app()
         self.add_pixels(app, {(0, 0), (483, 0)})
@@ -1036,6 +1108,8 @@ class TkSmokeTests(unittest.TestCase):
         overview = dialog.overview.get("1.0", "end-1c")
         code_info = dialog.code_info.get("1.0", "end-1c")
         self.assertIn("Drawing size", overview)
+        self.assertIn("Full optimizations", overview)
+        self.assertIn("Skipped empty structures", overview)
         self.assertIn(f"{plan.world_width:,}", overview)
         self.assertIn("Plan fingerprint", overview)
         self.assertIn(f"{generated.code_characters:,}", code_info)

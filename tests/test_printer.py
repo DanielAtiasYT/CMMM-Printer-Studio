@@ -10,6 +10,9 @@ from test_support import ExactCmmmSimulation, SOURCE_ROOT  # noqa: F401
 from cmmm_printer_studio.model import Bounds, DrawingSnapshot
 from cmmm_printer_studio.printer import (
     GenerationCancelled,
+    PRINTER_OPTIMIZATION_COMPACT,
+    PRINTER_OPTIMIZATION_FULL,
+    PRINTER_OPTIMIZATION_LEGACY,
     create_plan,
     decode_base74,
     decode_v3,
@@ -28,6 +31,9 @@ CREATURE_ROWS = (
     ".###..#......####..####....##..##.#.#......####...#..",
 )
 CREATURE_GOLDEN_SHA256 = (
+    "F3B8B3A1EE180EABCD1287093F49688C93EA00011E354043CA34EDE8CABB7F43"
+)
+CREATURE_LEGACY_SHA256 = (
     "691580254BF20A80C71916A6AFF637B98FBF35DA31A016703512DEC14081ABE2"
 )
 
@@ -108,6 +114,11 @@ class PrinterPlanningTests(unittest.TestCase):
         self.assertEqual(plan.pile_count, height)
         self.assertEqual(plan.pillar_count, height)
         self.assertEqual(plan.decoder_stages, 3)
+        self.assertEqual(plan.optimization_mode, PRINTER_OPTIMIZATION_FULL)
+        self.assertEqual(plan.structure_rows, (0, 1, 2))
+        self.assertEqual(plan.skipped_structure_count, 0)
+        self.assertTrue(plan.uses_compact_bottom)
+        self.assertTrue(plan.prunes_empty_structures)
         self.assertEqual(plan.world_width, 2 * 14 + 7 * height + 26)
         self.assertEqual(plan.world_height, 14 // 2 + 3 * height + 69)
         self.assertEqual(plan.machine_bounds_width, 14 + 7 * height + 3)
@@ -128,7 +139,7 @@ class PrinterPlanningTests(unittest.TestCase):
         self.assertEqual(plan.loaded_storage_blocks, sum(expected_loaded))
         self.assertEqual(
             plan.fixed_machine_cells,
-            height * height + 14 * height - 4,
+            height * height + 10 * height,
         )
         self.assertEqual(
             plan.total_machine_cells,
@@ -150,6 +161,29 @@ class PrinterPlanningTests(unittest.TestCase):
         )
         self.assertEqual(width_1001.world_width, 1001)
         self.assertTrue(width_1001.oversized)
+
+    def test_large_sparse_plan_deletes_every_unused_structure(self) -> None:
+        rows = ["1", *("0" for _ in range(998)), "1"]
+        snapshot = snapshot_from_rows(rows)
+        full = create_plan(snapshot, 0)
+        compact = create_plan(
+            snapshot,
+            0,
+            optimization_mode=PRINTER_OPTIMIZATION_COMPACT,
+        )
+
+        self.assertEqual(full.structure_rows, (0, 999))
+        self.assertEqual(full.pile_count, 2)
+        self.assertEqual(full.skipped_structure_count, 998)
+        self.assertEqual(full.decoder_stages, 999)
+        self.assertEqual(full.fixed_machine_cells, 2_020)
+        self.assertEqual(compact.pile_count, 1_000)
+        self.assertEqual(compact.decoder_stages, 499_500)
+        self.assertEqual(compact.fixed_machine_cells, 1_010_000)
+        self.assertLess(
+            full.fixed_machine_cells,
+            compact.fixed_machine_cells // 400,
+        )
 
     def test_translation_and_insertion_order_do_not_change_output(self) -> None:
         rows = ["10001", "00100", "01110"]
@@ -225,13 +259,13 @@ class PrinterGenerationTests(unittest.TestCase):
         self.assertEqual(plan.output_start_x, 121)
         self.assertEqual(plan.output_first_y, 75)
         self.assertEqual(plan.first_complete_tick, 102)
-        self.assertEqual(plan.total_machine_cells, 218)
+        self.assertEqual(plan.total_machine_cells, 198)
         self.assertEqual(
             [pile.total_loaded for pile in plan.piles],
             [5, 21, 20, 21, 12, 23],
         )
-        self.assertEqual(generated.occupied_cells, 218)
-        self.assertEqual(generated.code_characters, 1_112)
+        self.assertEqual(generated.occupied_cells, 198)
+        self.assertEqual(generated.code_characters, 1_026)
         self.assertEqual(generated.sha256, CREATURE_GOLDEN_SHA256)
         self.assertEqual(
             hashlib.sha256(generated.code.encode("utf-8")).hexdigest().upper(),
@@ -239,7 +273,7 @@ class PrinterGenerationTests(unittest.TestCase):
         )
         width, height, values = decode_v3(generated.code)
         self.assertEqual((width, height), (200, 120))
-        self.assertEqual(sum(value < 72 for value in values), 218)
+        self.assertEqual(sum(value < 72 for value in values), 198)
 
         expected = [
             row.replace(".", "0").replace("#", "1") + "0" * 13
@@ -259,7 +293,157 @@ class PrinterGenerationTests(unittest.TestCase):
                         plan.output_start_x,
                         plan.output_start_x + plan.logical_period,
                     )
-                    for row in range(plan.pile_count)
+                    for row in range(plan.drawing_height)
+                ]
+                self.assertEqual(actual, expected)
+
+    def test_legacy_mode_keeps_the_original_byte_exact_printer(self) -> None:
+        plan = create_plan(
+            snapshot_from_rows(CREATURE_ROWS),
+            reset_blocks=13,
+            optimization_mode=PRINTER_OPTIMIZATION_LEGACY,
+        )
+        generated = generate_level(plan)
+
+        self.assertFalse(plan.uses_compact_bottom)
+        self.assertFalse(plan.prunes_empty_structures)
+        self.assertEqual(plan.fixed_machine_cells, 116)
+        self.assertEqual(plan.total_machine_cells, 218)
+        self.assertEqual(generated.occupied_cells, 218)
+        self.assertEqual(generated.code_characters, 1_112)
+        self.assertEqual(generated.sha256, CREATURE_LEGACY_SHA256)
+
+    def test_compact_bottom_removes_the_four_old_tail_cells(self) -> None:
+        snapshot = snapshot_from_rows(["1", "1"])
+        compact = create_plan(
+            snapshot,
+            3,
+            optimization_mode=PRINTER_OPTIMIZATION_COMPACT,
+        )
+        legacy = create_plan(
+            snapshot,
+            3,
+            optimization_mode=PRINTER_OPTIMIZATION_LEGACY,
+        )
+        compact_width, _, compact_values = decode_v3(
+            generate_level(compact).code
+        )
+        legacy_width, _, legacy_values = decode_v3(
+            generate_level(legacy).code
+        )
+
+        left = compact.tape_x
+        top = compact.bottom_y - compact.side_capacity
+        old_tail = (
+            (left - 1, top - 3, 38),
+            (left + 1, top - 3, 36),
+            (left, top - 2, 38),
+            (left + 2, top - 2, 52),
+        )
+        for x, y, legacy_value in old_tail:
+            with self.subTest(x=x, y=y):
+                self.assertEqual(
+                    compact_values[y * compact_width + x],
+                    72,
+                )
+                self.assertEqual(
+                    legacy_values[y * legacy_width + x],
+                    legacy_value,
+                )
+
+    def test_full_mode_prunes_only_whole_empty_structures(self) -> None:
+        rows = ["10001", "00000", "00100", "00000", "01110"]
+        snapshot = snapshot_from_rows(rows)
+        full = create_plan(snapshot, 3)
+        compact = create_plan(
+            snapshot,
+            3,
+            optimization_mode=PRINTER_OPTIMIZATION_COMPACT,
+        )
+        legacy = create_plan(
+            snapshot,
+            3,
+            optimization_mode=PRINTER_OPTIMIZATION_LEGACY,
+        )
+
+        self.assertEqual(full.structure_rows, (0, 2, 4))
+        self.assertEqual(full.pile_count, 3)
+        self.assertEqual(full.skipped_structure_count, 2)
+        self.assertEqual(full.decoder_stages, 6)
+        self.assertEqual(full.fixed_machine_cells, 45)
+        self.assertEqual(full.total_machine_cells, 51)
+        self.assertEqual(compact.pile_count, 5)
+        self.assertEqual(compact.fixed_machine_cells, 75)
+        self.assertEqual(compact.total_machine_cells, 81)
+        self.assertEqual(legacy.fixed_machine_cells, 91)
+        self.assertEqual(legacy.total_machine_cells, 97)
+
+        generated = generate_level(full)
+        width, height, values = decode_v3(generated.code)
+        self.assertEqual(generated.occupied_cells, full.total_machine_cells)
+        self.assertLess(
+            generated.code_characters,
+            generate_level(compact).code_characters,
+        )
+
+        skipped_row = 1
+        skipped_left = full.tape_x + 5 * skipped_row
+        skipped_bottom = full.bottom_y - 3 * skipped_row
+        skipped_top = skipped_bottom - full.side_capacity
+        self.assertEqual(values[(skipped_top - 1) * width + skipped_left], 72)
+
+        active_row = 2
+        active_left = full.tape_x + 5 * active_row
+        active_bottom = full.bottom_y - 3 * active_row
+        active_top = active_bottom - full.side_capacity
+        self.assertEqual(values[(active_top - 1) * width + active_left], 16)
+
+        skipped_decoder_x = full.tape_x + 5 * 5 + 1 + 2
+        skipped_decoder_y = full.bottom_y - 3 * 5 + 5 + 6
+        self.assertEqual(
+            values[skipped_decoder_y * width + skipped_decoder_x],
+            72,
+        )
+        active_decoder_x = full.tape_x + 5 * 5 + 1 + 1
+        active_decoder_y = full.bottom_y - 3 * 5 + 5 + 3
+        self.assertEqual(
+            values[active_decoder_y * width + active_decoder_x],
+            18,
+        )
+
+        skipped_output_row = full.drawing_height - 1 - skipped_row
+        active_output_row = full.drawing_height - 1 - active_row
+        self.assertEqual(
+            values[
+                (full.output_first_y + skipped_output_row) * width
+                + full.sink_x
+            ],
+            72,
+        )
+        self.assertEqual(
+            values[
+                (full.output_first_y + active_output_row) * width
+                + full.sink_x
+            ],
+            16,
+        )
+
+        expected = [row + "000" for row in rows][::-1]
+        simulation = ExactCmmmSimulation(values, width, height)
+        checkpoints = {
+            full.first_complete_tick,
+            full.first_complete_tick + full.logical_period,
+        }
+        for tick in range(1, max(checkpoints) + 1):
+            simulation.step()
+            if tick in checkpoints:
+                actual = [
+                    simulation.mover_row(
+                        full.output_first_y + row,
+                        full.output_start_x,
+                        full.output_start_x + full.logical_period,
+                    )
+                    for row in range(full.drawing_height)
                 ]
                 self.assertEqual(actual, expected)
 
@@ -314,7 +498,18 @@ class PrinterGenerationTests(unittest.TestCase):
                     plan.total_machine_cells,
                 )
 
-                for row, pile in zip(rows, plan.piles):
+                expected_structure_rows = tuple(
+                    row_number
+                    for row_number, row in enumerate(rows)
+                    if "1" in row
+                )
+                self.assertEqual(
+                    plan.structure_rows,
+                    expected_structure_rows,
+                )
+                self.assertEqual(plan.pile_count, len(expected_structure_rows))
+                for pile in plan.piles:
+                    row = rows[pile.source_row]
                     self.assertEqual(
                         pile.total_loaded,
                         row.count("1") * plan.storage_copies,
@@ -356,6 +551,91 @@ class PrinterGenerationTests(unittest.TestCase):
                             expected,
                             f"incorrect raster at tick {tick}",
                         )
+
+    def test_96_seeded_sparse_row_pruning_cases(self) -> None:
+        randomizer = random.Random(0x5A85E)
+        pruned_cases = 0
+        for case_number in range(96):
+            height = randomizer.choice((2, 3, 4, 5, 6, 8, 10, 12))
+            period = randomizer.choice((1, 2, 3, 5, 8, 13, 21))
+            reset = randomizer.randrange(5)
+            rows: list[str] = []
+            for row_number in range(height):
+                should_be_empty = (
+                    row_number not in (0, height - 1)
+                    and randomizer.random() < 0.48
+                )
+                if should_be_empty:
+                    rows.append("0" * period)
+                    continue
+                bits = [
+                    "1" if randomizer.random() < 0.34 else "0"
+                    for _ in range(period)
+                ]
+                bits[(row_number * 5 + case_number) % period] = "1"
+                rows.append("".join(bits))
+
+            expected_structure_rows = tuple(
+                row_number
+                for row_number, row in enumerate(rows)
+                if "1" in row
+            )
+            if len(expected_structure_rows) < height:
+                pruned_cases += 1
+
+            with self.subTest(
+                case=case_number,
+                height=height,
+                period=period,
+                reset=reset,
+            ):
+                plan = create_plan(snapshot_from_rows(rows), reset)
+                self.assertEqual(plan.structure_rows, expected_structure_rows)
+                self.assertEqual(
+                    plan.skipped_structure_count,
+                    height - len(expected_structure_rows),
+                )
+                generated = generate_level(plan)
+                width, decoded_height, values = decode_v3(generated.code)
+                self.assertEqual(
+                    generated.occupied_cells,
+                    plan.total_machine_cells,
+                )
+
+                expected = [row + "0" * reset for row in rows][::-1]
+                simulation = ExactCmmmSimulation(
+                    values,
+                    width,
+                    decoded_height,
+                )
+                original_topology = simulation.fixed_topology()
+                checkpoints = {
+                    plan.first_complete_tick + multiple * plan.logical_period
+                    for multiple in range(3)
+                }
+                for tick in range(1, max(checkpoints) + 1):
+                    simulation.step()
+                    self.assertEqual(
+                        simulation.fixed_topology(),
+                        original_topology,
+                        f"fixed topology changed at tick {tick}",
+                    )
+                    if tick in checkpoints:
+                        actual = [
+                            simulation.mover_row(
+                                plan.output_first_y + row,
+                                plan.output_start_x,
+                                plan.output_start_x + plan.logical_period,
+                            )
+                            for row in range(height)
+                        ]
+                        self.assertEqual(
+                            actual,
+                            expected,
+                            f"incorrect sparse raster at tick {tick}",
+                        )
+
+        self.assertGreater(pruned_cases, 70)
 
 
 if __name__ == "__main__":

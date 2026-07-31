@@ -7,6 +7,11 @@ from pathlib import Path
 
 from test_support import SOURCE_ROOT  # noqa: F401
 
+from cmmm_printer_studio.printer import (
+    DEFAULT_PRINTER_OPTIMIZATION,
+    PRINTER_OPTIMIZATION_COMPACT,
+    PRINTER_OPTIMIZATION_FULL,
+)
 from cmmm_printer_studio.settings import (
     DEFAULT_TEXT_FONT,
     DEFAULT_TEXT_LETTER_SPACING,
@@ -25,6 +30,10 @@ class SettingsTests(unittest.TestCase):
     def test_defaults_match_v11_controls(self) -> None:
         settings = AppSettings()
         self.assertEqual(settings.output_format, "V3")
+        self.assertEqual(
+            settings.printer_optimization,
+            PRINTER_OPTIMIZATION_FULL,
+        )
         self.assertEqual(settings.selection_when_pen, SELECTION_CLEAR)
         self.assertEqual(settings.pan_pixels, 48)
         self.assertEqual(settings.fast_pan_multiplier, 4)
@@ -48,6 +57,7 @@ class SettingsTests(unittest.TestCase):
     ) -> None:
         chosen = AppSettings(
             output_format="V3",
+            printer_optimization=PRINTER_OPTIMIZATION_COMPACT,
             selection_when_pen=SELECTION_KEEP_HIDDEN,
             pan_pixels=72,
             fast_pan_multiplier=6,
@@ -66,6 +76,10 @@ class SettingsTests(unittest.TestCase):
             payload = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(payload["settings"]["output_format"], "V3")
             self.assertEqual(
+                payload["settings"]["printer_optimization"],
+                PRINTER_OPTIMIZATION_COMPACT,
+            )
+            self.assertEqual(
                 payload["settings"]["text_font_id"],
                 SUPPORTED_TEXT_FONTS[1],
             )
@@ -82,6 +96,7 @@ class SettingsTests(unittest.TestCase):
     def test_invalid_or_out_of_range_settings_fall_back_safely(self) -> None:
         validated = AppSettings(
             output_format="V999",
+            printer_optimization="delete_everything_even_the_drawing",
             selection_when_pen="show_an_ugly_box",
             pan_pixels=-500,
             fast_pan_multiplier=500,
@@ -91,6 +106,10 @@ class SettingsTests(unittest.TestCase):
             text_line_spacing=500,
         ).validated()
         self.assertEqual(validated.output_format, "V3")
+        self.assertEqual(
+            validated.printer_optimization,
+            DEFAULT_PRINTER_OPTIMIZATION,
+        )
         self.assertEqual(validated.selection_when_pen, SELECTION_CLEAR)
         self.assertEqual(validated.pan_pixels, 12)
         self.assertEqual(validated.fast_pan_multiplier, 10)
@@ -125,6 +144,10 @@ class SettingsTests(unittest.TestCase):
             loaded = load_settings(path)
 
         self.assertEqual(loaded.output_format, "V3")
+        self.assertEqual(
+            loaded.printer_optimization,
+            PRINTER_OPTIMIZATION_FULL,
+        )
         self.assertEqual(
             loaded.selection_when_pen,
             SELECTION_KEEP_HIDDEN,
