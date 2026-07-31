@@ -1,0 +1,41 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 4, 2, 0),
+    prodvers=(1, 4, 2, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          "040904B0",
+          [
+            StringStruct("CompanyName", "DanielAtias"),
+            StringStruct(
+              "FileDescription",
+              "Draw pixel art and generate complete CMMM printer levels."
+            ),
+            StringStruct("FileVersion", "1.4.2.0"),
+            StringStruct("InternalName", "CMMM Printer Studio"),
+            StringStruct(
+              "LegalCopyright",
+              "Copyright (c) 2026 DanielAtias. MIT licensed."
+            ),
+            StringStruct(
+              "OriginalFilename",
+              "CMMM Printer Studio.exe"
+            ),
+            StringStruct("ProductName", "CMMM Printer Studio"),
+            StringStruct("ProductVersion", "1.4.2.0")
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct("Translation", [1033, 1200])])
+  ]
+)

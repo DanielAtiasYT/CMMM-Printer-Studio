@@ -1,0 +1,474 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+from dataclasses import dataclass
+from typing import Callable
+
+from .model import DrawingSnapshot
+
+
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!$%&+-.=?^{}"
+EMPTY = 72
+MAX_RECOMMENDED_DIMENSION = 1000
+
+
+class GenerationCancelled(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class StoragePileStats:
+    pile_number: int
+    source_row: int
+    left_capacity: int
+    right_capacity: int
+    total_capacity: int
+    left_loaded: int
+    right_loaded: int
+    total_loaded: int
+
+
+@dataclass(frozen=True, slots=True)
+class PrinterPlan:
+    snapshot: DrawingSnapshot
+    reset_blocks: int
+    logical_period: int
+    storage_copies: int
+    storage_period: int
+    side_capacity: int
+    pile_count: int
+    pillar_count: int
+    decoder_stages: int
+    tape_x: int
+    bottom_y: int
+    output_start_x: int
+    sink_x: int
+    output_first_y: int
+    world_width: int
+    world_height: int
+    machine_bounds_width: int
+    machine_bounds_height: int
+    fixed_machine_cells: int
+    loaded_storage_blocks: int
+    total_machine_cells: int
+    first_complete_tick: int
+    oversized: bool
+    piles: tuple[StoragePileStats, ...]
+    fingerprint: str
+
+    @property
+    def drawing_width(self) -> int:
+        return self.snapshot.width
+
+    @property
+    def drawing_height(self) -> int:
+        return self.snapshot.height
+
+
+@dataclass(frozen=True, slots=True)
+class GeneratedLevel:
+    code: str
+    sha256: str
+    occupied_cells: int
+    code_characters: int
+    plan_fingerprint: str
+
+
+def _storage_copies(logical_period: int) -> int:
+    if logical_period <= 0:
+        raise ValueError("The print period must be positive.")
+    copies = 1
+    while logical_period * copies < 4 or (logical_period * copies) % 2:
+        copies += 1
+    return copies
+
+
+def _phase_slot(
+    physical_position: int,
+    storage_period: int,
+    phase: int,
+) -> int:
+    # programmed = rotate_left(reverse(physical_bits), phase)
+    return (storage_period - 1 - physical_position - phase) % storage_period
+
+
+def create_plan(snapshot: DrawingSnapshot, reset_blocks: int) -> PrinterPlan:
+    if reset_blocks < 0:
+        raise ValueError("Reset blocks cannot be negative.")
+
+    rows = snapshot.height
+    logical_period = snapshot.width + reset_blocks
+    copies = _storage_copies(logical_period)
+    storage_period = logical_period * copies
+    side_capacity = storage_period // 2
+
+    tape_x = storage_period + 15
+    bottom_y = side_capacity + 3 * (rows - 1) + 42
+    output_start_x = tape_x + 7 * rows - 2
+    sink_x = 2 * storage_period + 7 * rows + 16
+    output_first_y = side_capacity + 42
+    world_width = 2 * storage_period + 7 * rows + 26
+    world_height = side_capacity + 3 * rows + 69
+    machine_bounds_width = storage_period + 7 * rows + 3
+    machine_bounds_height = side_capacity + 3 * rows
+
+    row_map = snapshot.row_map()
+    pile_stats: list[StoragePileStats] = []
+    loaded_storage_blocks = 0
+    for row in range(rows):
+        phase = (side_capacity - 1 - 5 * row) % storage_period
+        left_loaded = 0
+        right_loaded = 0
+        for copy in range(copies):
+            copy_offset = copy * logical_period
+            for source_x in row_map.get(row, ()):
+                slot = _phase_slot(
+                    copy_offset + source_x,
+                    storage_period,
+                    phase,
+                )
+                if 1 <= slot <= side_capacity:
+                    left_loaded += 1
+                else:
+                    right_loaded += 1
+        total_loaded = left_loaded + right_loaded
+        loaded_storage_blocks += total_loaded
+        pile_stats.append(
+            StoragePileStats(
+                pile_number=row + 1,
+                source_row=row,
+                left_capacity=side_capacity,
+                right_capacity=side_capacity,
+                total_capacity=storage_period,
+                left_loaded=left_loaded,
+                right_loaded=right_loaded,
+                total_loaded=total_loaded,
+            )
+        )
+
+    fixed_machine_cells = rows * rows + 14 * rows - 4
+    total_machine_cells = fixed_machine_cells + loaded_storage_blocks
+    decoder_stages = rows * (rows - 1) // 2
+    oversized = (
+        world_width > MAX_RECOMMENDED_DIMENSION
+        or world_height > MAX_RECOMMENDED_DIMENSION
+    )
+
+    fingerprint_payload = {
+        "schema": 1,
+        "rows": snapshot.rows,
+        "width": snapshot.width,
+        "height": snapshot.height,
+        "reset": reset_blocks,
+        "logical_period": logical_period,
+        "storage_period": storage_period,
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            fingerprint_payload,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    return PrinterPlan(
+        snapshot=snapshot,
+        reset_blocks=reset_blocks,
+        logical_period=logical_period,
+        storage_copies=copies,
+        storage_period=storage_period,
+        side_capacity=side_capacity,
+        pile_count=rows,
+        pillar_count=rows,
+        decoder_stages=decoder_stages,
+        tape_x=tape_x,
+        bottom_y=bottom_y,
+        output_start_x=output_start_x,
+        sink_x=sink_x,
+        output_first_y=output_first_y,
+        world_width=world_width,
+        world_height=world_height,
+        machine_bounds_width=machine_bounds_width,
+        machine_bounds_height=machine_bounds_height,
+        fixed_machine_cells=fixed_machine_cells,
+        loaded_storage_blocks=loaded_storage_blocks,
+        total_machine_cells=total_machine_cells,
+        first_complete_tick=logical_period + 7 * rows - 6,
+        oversized=oversized,
+        piles=tuple(pile_stats),
+        fingerprint=fingerprint,
+    )
+
+
+def encode_base74(value: int) -> str:
+    if value < 0:
+        raise ValueError("base74 values must be non-negative")
+    if value < 74:
+        return ALPHABET[value]
+    result = ""
+    while value:
+        result = ALPHABET[value % 74] + result
+        value //= 74
+    return result
+
+
+def decode_base74(text: str) -> int:
+    value = 0
+    for character in text:
+        value = value * 74 + ALPHABET.index(character)
+    return value
+
+
+def _encode_run(value: int, count: int, output: list[str]) -> None:
+    if count <= 0:
+        return
+    output.append(ALPHABET[value])
+    repeats = count - 1
+    if repeats == 0:
+        return
+    if repeats < 74:
+        output.extend(("(0)", ALPHABET[repeats]))
+    else:
+        output.extend(("(0(", encode_base74(repeats), ")"))
+
+
+def encode_sparse_v3(
+    width: int,
+    height: int,
+    cells: dict[int, int],
+    *,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    if width <= 0 or height <= 0:
+        raise ValueError("CMMM world dimensions must be positive.")
+    total = width * height
+    ordered = sorted(cells.items())
+    output: list[str] = []
+    cursor = 0
+    index = 0
+    while index < len(ordered):
+        if index % 4096 == 0 and cancel_event is not None:
+            if cancel_event.is_set():
+                raise GenerationCancelled("Printer generation was cancelled.")
+        position, value = ordered[index]
+        if not (0 <= position < total):
+            raise ValueError(f"cell index {position} is outside the world")
+        if value < 0 or value >= 72:
+            raise ValueError(f"invalid occupied-cell value: {value}")
+        if position < cursor:
+            raise ValueError(f"duplicate or unsorted cell index: {position}")
+        if position > cursor:
+            _encode_run(EMPTY, position - cursor, output)
+            cursor = position
+
+        run_value = value
+        run_count = 1
+        index += 1
+        cursor += 1
+        while index < len(ordered):
+            next_position, next_value = ordered[index]
+            if next_position != cursor or next_value != run_value:
+                break
+            run_count += 1
+            cursor += 1
+            index += 1
+        _encode_run(run_value, run_count, output)
+
+    if cursor < total:
+        _encode_run(EMPTY, total - cursor, output)
+    return ";".join(
+        (
+            "V3",
+            encode_base74(width),
+            encode_base74(height),
+            "".join(output),
+            "",
+            "",
+            "0",
+        )
+    )
+
+
+def decode_v3(code: str) -> tuple[int, int, list[int]]:
+    parts = code.strip().split(";")
+    if len(parts) < 4 or parts[0] != "V3":
+        raise ValueError("not a CMMM V3 level")
+    width = decode_base74(parts[1])
+    height = decode_base74(parts[2])
+    encoded = parts[3]
+    values: list[int] = []
+    cursor = 0
+    while cursor < len(encoded):
+        character = encoded[cursor]
+        if character == ")":
+            cursor += 2
+            distance = ALPHABET.index(encoded[cursor - 1])
+            count = ALPHABET.index(encoded[cursor])
+        elif character == "(":
+            cursor += 1
+            start = cursor
+            while encoded[cursor] not in "()":
+                cursor += 1
+            distance = decode_base74(encoded[start:cursor])
+            delimiter = encoded[cursor]
+            if delimiter == ")":
+                cursor += 1
+                count = ALPHABET.index(encoded[cursor])
+            else:
+                cursor += 1
+                start = cursor
+                while encoded[cursor] != ")":
+                    cursor += 1
+                count = decode_base74(encoded[start:cursor])
+        else:
+            values.append(ALPHABET.index(character))
+            cursor += 1
+            continue
+        for _ in range(count):
+            values.append(values[len(values) - distance - 1])
+        cursor += 1
+    if len(values) != width * height:
+        raise ValueError(
+            f"decoded {len(values)} cells, expected {width * height}"
+        )
+    return width, height, values
+
+
+def generate_level(
+    plan: PrinterPlan,
+    *,
+    cancel_event: threading.Event | None = None,
+    progress: Callable[[float, str], None] | None = None,
+) -> GeneratedLevel:
+    width = plan.world_width
+    height = plan.world_height
+    occupied: dict[int, int] = {}
+    rows = plan.pile_count
+    storage_period = plan.storage_period
+    side_capacity = plan.side_capacity
+    row_map = plan.snapshot.row_map()
+
+    def cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise GenerationCancelled("Printer generation was cancelled.")
+
+    def report(fraction: float, message: str) -> None:
+        if progress is not None:
+            progress(max(0.0, min(1.0, fraction)), message)
+
+    def put(x: int, y: int, value: int) -> None:
+        if not (0 <= x < width and 0 <= y < height):
+            raise ValueError(
+                f"generated cell ({x}, {y}) is outside {width}x{height}"
+            )
+        index = y * width + x
+        existing = occupied.get(index)
+        if existing is not None:
+            raise ValueError(
+                f"generated-cell collision at ({x}, {y}): "
+                f"{existing} versus {value}"
+            )
+        occupied[index] = value
+
+    report(0.01, "Planning storage piles")
+    for row in range(rows):
+        cancelled()
+        left = plan.tape_x + 5 * row
+        right = left + 2
+        bottom = plan.bottom_y - 3 * row
+        top = bottom - side_capacity
+
+        if row < rows - 1:
+            put(left - 1, top - 3, 38)
+            put(left + 1, top - 3, 36)
+            put(left, top - 2, 38)
+            put(right, top - 2, 52)
+        put(left, top - 1, 16)
+        put(right, top - 1, 2)
+        put(left + 1, top, 0)
+        put(left + 3, top, 2)
+
+        put(left - 1, bottom, 38)
+        put(left + 1, bottom, 36)
+        put(left + 3, bottom, 0)
+        put(left, bottom + 1, 38)
+        put(right, bottom + 1, 52)
+        put(left + 4, bottom + 1, 2)
+
+        phase = (side_capacity - 1 - 5 * row) % storage_period
+        for copy in range(plan.storage_copies):
+            copy_offset = copy * plan.logical_period
+            for source_x in row_map.get(row, ()):
+                slot = _phase_slot(
+                    copy_offset + source_x,
+                    storage_period,
+                    phase,
+                )
+                if slot == 0:
+                    put(right, top, 24)
+                elif slot < side_capacity:
+                    put(left, top + slot, 24)
+                elif slot == side_capacity:
+                    put(left, bottom, 60)
+                else:
+                    put(right, bottom - (slot - side_capacity), 60)
+
+        if row % 16 == 0 or row == rows - 1:
+            report(
+                0.05 + 0.45 * ((row + 1) / rows),
+                f"Building storage pile {row + 1:,} of {rows:,}",
+            )
+
+    report(0.52, "Building row-alignment structures")
+    decoder_total = max(1, plan.decoder_stages)
+    decoder_done = 0
+    for decoder_row in range(rows - 1):
+        cancelled()
+        for column in range((rows - 1) - decoder_row):
+            generator_x = (
+                plan.tape_x + 5 * rows + 1 + 2 * decoder_row + column
+            )
+            generator_y = (
+                plan.bottom_y
+                - 3 * rows
+                + 5
+                + decoder_row
+                + 3 * column
+            )
+            put(generator_x, generator_y, 18)
+            put(generator_x + 1, generator_y + 1, 16)
+            decoder_done += 1
+        if decoder_row % 16 == 0 or decoder_row == rows - 2:
+            report(
+                0.52 + 0.28 * (decoder_done / decoder_total),
+                f"Aligning output rows {decoder_done:,}/{decoder_total:,}",
+            )
+
+    for output_row in range(rows):
+        put(plan.sink_x, plan.output_first_y + output_row, 16)
+
+    cancelled()
+    if len(occupied) != plan.total_machine_cells:
+        raise AssertionError(
+            "Generated cell count does not match the printer plan: "
+            f"{len(occupied)} versus {plan.total_machine_cells}"
+        )
+
+    report(0.84, "Encoding CMMM level code")
+    code = encode_sparse_v3(
+        width,
+        height,
+        occupied,
+        cancel_event=cancel_event,
+    )
+    digest = hashlib.sha256(code.encode("utf-8")).hexdigest().upper()
+    report(1.0, "Printer code ready")
+    return GeneratedLevel(
+        code=code,
+        sha256=digest,
+        occupied_cells=len(occupied),
+        code_characters=len(code),
+        plan_fingerprint=plan.fingerprint,
+    )

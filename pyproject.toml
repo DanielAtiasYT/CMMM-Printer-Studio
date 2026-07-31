@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cmmm-printer-studio"
+version = "1.4.2"
+description = "Draw pixel art and export complete CMMM printer levels."
+authors = [{ name = "DanielAtias" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.gui-scripts]
+cmmm-printer-studio = "cmmm_printer_studio.app:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
