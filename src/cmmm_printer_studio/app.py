@@ -825,6 +825,9 @@ class PrinterStudioApp:
                 snapshot,
                 reset,
                 optimization_mode=self.settings.printer_optimization,
+                merge_empty_structure_gaps=(
+                    self.settings.merge_empty_structure_gaps
+                ),
             )
         except (TypeError, ValueError) as error:
             self.current_plan = None
@@ -1056,7 +1059,10 @@ class PrinterStudioApp:
         )
         if chosen is None:
             return self.settings
-        previous_optimization = self.settings.printer_optimization
+        previous_plan_settings = (
+            self.settings.printer_optimization,
+            self.settings.merge_empty_structure_gaps,
+        )
         try:
             self.settings = save_settings(chosen)
         except OSError as error:
@@ -1071,7 +1077,11 @@ class PrinterStudioApp:
                 self.canvas.clear_selection(clear_clipboard=False)
             else:
                 self.canvas.set_selection_visible(False)
-        if self.settings.printer_optimization != previous_optimization:
+        current_plan_settings = (
+            self.settings.printer_optimization,
+            self.settings.merge_empty_structure_gaps,
+        )
+        if current_plan_settings != previous_plan_settings:
             if self._plan_after_id is not None:
                 self.root.after_cancel(self._plan_after_id)
                 self._plan_after_id = None

@@ -534,6 +534,24 @@ class NerdInfoDialog(tk.Toplevel):
                 "Skipped empty structures",
                 f"{plan.skipped_structure_count:,}",
             ),
+            (
+                "Merge empty gaps",
+                "On" if plan.compacts_structure_gaps else "Off",
+            ),
+            (
+                "Merged structure gaps",
+                f"{plan.merged_structure_gap_count:,}",
+            ),
+            ("Physical route rows", f"{plan.route_row_count:,}"),
+            (
+                "Alignment stages saved",
+                f"{plan.saved_alignment_stages:,}",
+            ),
+            (
+                "World space saved",
+                f"{plan.saved_world_columns:,} columns, "
+                f"{plan.saved_world_rows:,} rows",
+            ),
             ("Alignment stages", f"{plan.decoder_stages:,}"),
             ("Generated level", f"{plan.world_width:,} × {plan.world_height:,}"),
             (

@@ -133,6 +133,11 @@ class TextUiTests(unittest.TestCase):
             dialog.printer_optimization_var.get(),
             optimization_names[PRINTER_OPTIMIZATION_FULL],
         )
+        self.assertTrue(dialog.merge_empty_structure_gaps_var.get())
+        self.assertEqual(
+            str(dialog.merge_empty_structure_gaps_check["state"]),
+            "normal",
+        )
         self.assertGreaterEqual(len(dialog.font_box["values"]), 3)
         self.assertEqual(len(dialog.text_spacing_spinboxes), 3)
         self.assertTrue(dialog.bind("<Control-z>"))
@@ -158,12 +163,19 @@ class TextUiTests(unittest.TestCase):
         normal.printer_optimization_var.set(
             optimization_names[PRINTER_OPTIMIZATION_LEGACY]
         )
+        normal.merge_empty_structure_gaps_var.set(False)
+        normal._sync_gap_option_state()
+        self.assertEqual(
+            str(normal.merge_empty_structure_gaps_check["state"]),
+            "disabled",
+        )
         normal._accept()
         assert normal.result is not None
         self.assertEqual(
             normal.result.printer_optimization,
             PRINTER_OPTIMIZATION_LEGACY,
         )
+        self.assertFalse(normal.result.merge_empty_structure_gaps)
 
     def test_text_settings_callback_preserves_draft_and_restores_editor(
         self,
@@ -497,6 +509,60 @@ class TextUiTests(unittest.TestCase):
         ):
             self.assert_widget_inside(widget, text_dialog)
         text_dialog._cancel()
+
+    def test_general_settings_scroll_at_minimum_size_and_high_dpi(self) -> None:
+        original_scaling = float(self.root.tk.call("tk", "scaling"))
+        settings: SettingsDialog | None = None
+        try:
+            self.root.tk.call("tk", "scaling", 2.0)
+            self.root.geometry("1080x680+30+30")
+            self.root.deiconify()
+            self.root.update()
+
+            settings = SettingsDialog(
+                self.root,
+                AppSettings(),
+                initial_tab="general",
+            )
+            settings.geometry("620x520")
+            self.root.update()
+
+            self.assertTrue(settings.cancel_button.winfo_ismapped())
+            self.assertTrue(settings.save_button.winfo_ismapped())
+            self.assert_widget_inside(settings.cancel_button, settings)
+            self.assert_widget_inside(settings.save_button, settings)
+            self.assertTrue(
+                settings.merge_empty_structure_gaps_check.winfo_ismapped()
+            )
+
+            scroll_bounds = tuple(
+                int(float(value))
+                for value in str(
+                    settings.general_canvas["scrollregion"]
+                ).split()
+            )
+            self.assertEqual(len(scroll_bounds), 4)
+            self.assertGreater(
+                scroll_bounds[3] - scroll_bounds[1],
+                settings.general_canvas.winfo_height(),
+            )
+
+            settings.general_canvas.yview_moveto(1.0)
+            self.root.update()
+            canvas_top = settings.general_canvas.winfo_rooty()
+            canvas_bottom = canvas_top + settings.general_canvas.winfo_height()
+            for spinbox in (
+                settings.pan_pixels_spinbox,
+                settings.fast_multiplier_spinbox,
+            ):
+                spinbox_top = spinbox.winfo_rooty()
+                spinbox_bottom = spinbox_top + spinbox.winfo_height()
+                self.assertGreater(spinbox_bottom, canvas_top)
+                self.assertLess(spinbox_top, canvas_bottom)
+        finally:
+            if settings is not None and settings.winfo_exists():
+                settings.destroy()
+            self.root.tk.call("tk", "scaling", original_scaling)
 
 
 if __name__ == "__main__":

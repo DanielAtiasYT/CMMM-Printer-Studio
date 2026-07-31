@@ -34,6 +34,7 @@ class SettingsTests(unittest.TestCase):
             settings.printer_optimization,
             PRINTER_OPTIMIZATION_FULL,
         )
+        self.assertTrue(settings.merge_empty_structure_gaps)
         self.assertEqual(settings.selection_when_pen, SELECTION_CLEAR)
         self.assertEqual(settings.pan_pixels, 48)
         self.assertEqual(settings.fast_pan_multiplier, 4)
@@ -58,6 +59,7 @@ class SettingsTests(unittest.TestCase):
         chosen = AppSettings(
             output_format="V3",
             printer_optimization=PRINTER_OPTIMIZATION_COMPACT,
+            merge_empty_structure_gaps=False,
             selection_when_pen=SELECTION_KEEP_HIDDEN,
             pan_pixels=72,
             fast_pan_multiplier=6,
@@ -79,6 +81,9 @@ class SettingsTests(unittest.TestCase):
                 payload["settings"]["printer_optimization"],
                 PRINTER_OPTIMIZATION_COMPACT,
             )
+            self.assertFalse(
+                payload["settings"]["merge_empty_structure_gaps"]
+            )
             self.assertEqual(
                 payload["settings"]["text_font_id"],
                 SUPPORTED_TEXT_FONTS[1],
@@ -97,6 +102,7 @@ class SettingsTests(unittest.TestCase):
         validated = AppSettings(
             output_format="V999",
             printer_optimization="delete_everything_even_the_drawing",
+            merge_empty_structure_gaps="maybe",  # type: ignore[arg-type]
             selection_when_pen="show_an_ugly_box",
             pan_pixels=-500,
             fast_pan_multiplier=500,
@@ -110,6 +116,7 @@ class SettingsTests(unittest.TestCase):
             validated.printer_optimization,
             DEFAULT_PRINTER_OPTIMIZATION,
         )
+        self.assertTrue(validated.merge_empty_structure_gaps)
         self.assertEqual(validated.selection_when_pen, SELECTION_CLEAR)
         self.assertEqual(validated.pan_pixels, 12)
         self.assertEqual(validated.fast_pan_multiplier, 10)
@@ -148,6 +155,7 @@ class SettingsTests(unittest.TestCase):
             loaded.printer_optimization,
             PRINTER_OPTIMIZATION_FULL,
         )
+        self.assertTrue(loaded.merge_empty_structure_gaps)
         self.assertEqual(
             loaded.selection_when_pen,
             SELECTION_KEEP_HIDDEN,

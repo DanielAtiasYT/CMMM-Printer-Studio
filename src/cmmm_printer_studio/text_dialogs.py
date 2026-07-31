@@ -6,6 +6,7 @@ from tkinter import messagebox, ttk
 
 from .settings import (
     PRINTER_OPTIMIZATION_OPTIONS,
+    PRINTER_OPTIMIZATION_FULL,
     SELECTION_CLEAR,
     SELECTION_KEEP_HIDDEN,
     SUPPORTED_OUTPUT_FORMATS,
@@ -64,6 +65,9 @@ class SettingsDialog(tk.Toplevel):
                 current.printer_optimization
             ]
         )
+        self.merge_empty_structure_gaps_var = tk.BooleanVar(
+            value=current.merge_empty_structure_gaps
+        )
         self.selection_var = tk.StringVar(value=current.selection_when_pen)
         self.pan_pixels_var = tk.StringVar(value=str(current.pan_pixels))
         self.fast_multiplier_var = tk.StringVar(
@@ -84,8 +88,10 @@ class SettingsDialog(tk.Toplevel):
 
         outer = tk.Frame(self, background=BG, padx=22, pady=18)
         outer.pack(fill="both", expand=True)
+        outer.grid_columnconfigure(0, weight=1)
+        outer.grid_rowconfigure(1, weight=1)
         header = tk.Frame(outer, background=BG)
-        header.pack(fill="x", pady=(0, 12))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         tk.Label(
             header,
             text="SETTINGS",
@@ -103,12 +109,46 @@ class SettingsDialog(tk.Toplevel):
             ).pack(side="right")
 
         self.notebook = ttk.Notebook(outer)
-        self.notebook.pack(fill="both", expand=True)
-        self.general_page = tk.Frame(
+        self.notebook.grid(row=1, column=0, sticky="nsew")
+        self.general_tab = tk.Frame(
             self.notebook,
+            background=BG,
+        )
+        self.general_canvas = tk.Canvas(
+            self.general_tab,
+            background=BG,
+            borderwidth=0,
+            highlightthickness=0,
+            takefocus=True,
+        )
+        self.general_scrollbar = ttk.Scrollbar(
+            self.general_tab,
+            orient="vertical",
+            command=self.general_canvas.yview,
+        )
+        self.general_canvas.configure(
+            yscrollcommand=self.general_scrollbar.set
+        )
+        self.general_scrollbar.pack(side="right", fill="y")
+        self.general_canvas.pack(side="left", fill="both", expand=True)
+        self.general_page = tk.Frame(
+            self.general_canvas,
             background=BG,
             padx=18,
             pady=12,
+        )
+        self._general_canvas_window = self.general_canvas.create_window(
+            (0, 0),
+            window=self.general_page,
+            anchor="nw",
+        )
+        self.general_page.bind(
+            "<Configure>",
+            self._sync_general_scrollregion,
+        )
+        self.general_canvas.bind(
+            "<Configure>",
+            self._resize_general_page,
         )
         self.text_page = tk.Frame(
             self.notebook,
@@ -116,17 +156,18 @@ class SettingsDialog(tk.Toplevel):
             padx=18,
             pady=12,
         )
-        self.notebook.add(self.general_page, text="General")
+        self.notebook.add(self.general_tab, text="General")
         self.notebook.add(self.text_page, text="Text")
         self._build_general_page()
+        self._bind_general_mousewheel()
         self._build_text_page()
         self.notebook.select(
-            self.text_page if initial_tab == "text" else self.general_page
+            self.text_page if initial_tab == "text" else self.general_tab
         )
 
         buttons = tk.Frame(outer, background=BG)
-        buttons.pack(fill="x", pady=(14, 0))
-        tk.Button(
+        buttons.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+        self.cancel_button = tk.Button(
             buttons,
             text="Cancel",
             command=self.destroy,
@@ -138,8 +179,9 @@ class SettingsDialog(tk.Toplevel):
             padx=20,
             pady=9,
             font=("Segoe UI Semibold", 10),
-        ).pack(side="left")
-        tk.Button(
+        )
+        self.cancel_button.pack(side="left")
+        self.save_button = tk.Button(
             buttons,
             text="Save settings",
             command=self._accept,
@@ -151,7 +193,8 @@ class SettingsDialog(tk.Toplevel):
             padx=20,
             pady=9,
             font=("Segoe UI Semibold", 10),
-        ).pack(side="right")
+        )
+        self.save_button.pack(side="right")
 
         self.bind("<Escape>", lambda _event: self.destroy())
         self.bind("<Return>", lambda _event: self._accept())
@@ -187,11 +230,35 @@ class SettingsDialog(tk.Toplevel):
             width=32,
         )
         self.printer_optimization_box.pack(fill="x", pady=(4, 3))
+        self.printer_optimization_box.bind(
+            "<<ComboboxSelected>>",
+            self._sync_gap_option_state,
+        )
         self._help(
             body,
             "Full optimizations uses the new compact bottom and removes "
             "whole empty structures. Legacy keeps the original printer.",
         )
+        self.merge_empty_structure_gaps_check = tk.Checkbutton(
+            body,
+            text="Merge empty structure gaps (recommended)",
+            variable=self.merge_empty_structure_gaps_var,
+            anchor="w",
+            background=BG,
+            foreground=TEXT,
+            activebackground=BG,
+            activeforeground="#FFFFFF",
+            disabledforeground=MUTED,
+            selectcolor=PANEL,
+            font=("Segoe UI", 10),
+        )
+        self.merge_empty_structure_gaps_check.pack(fill="x", pady=(6, 1))
+        self._help(
+            body,
+            "Full mode closes empty gaps inside the printer paths while "
+            "keeping every blank row in the printed image.",
+        )
+        self._sync_gap_option_state()
 
         self._label(body, "When switching from Selector to Pen")
         for value, label in (
@@ -363,6 +430,51 @@ class SettingsDialog(tk.Toplevel):
             font=("Segoe UI", 9),
         ).pack(fill="x")
 
+    def _sync_general_scrollregion(
+        self,
+        _event: tk.Event | None = None,
+    ) -> None:
+        bounds = self.general_canvas.bbox("all")
+        if bounds is not None:
+            self.general_canvas.configure(scrollregion=bounds)
+
+    def _resize_general_page(self, event: tk.Event) -> None:
+        self.general_canvas.itemconfigure(
+            self._general_canvas_window,
+            width=max(1, event.width),
+        )
+
+    def _bind_general_mousewheel(self) -> None:
+        pending: list[tk.Misc] = [self.general_canvas, self.general_page]
+        while pending:
+            widget = pending.pop()
+            widget.bind("<MouseWheel>", self._scroll_general, add="+")
+            pending.extend(widget.winfo_children())
+
+    def _scroll_general(self, event: tk.Event) -> str | None:
+        if self.notebook.select() != str(self.general_tab):
+            return None
+        if event.delta:
+            self.general_canvas.yview_scroll(
+                -1 if event.delta > 0 else 1,
+                "units",
+            )
+        return "break"
+
+    def _sync_gap_option_state(
+        self,
+        _event: tk.Event | None = None,
+    ) -> None:
+        full_label = PRINTER_OPTIMIZATION_LABELS[
+            PRINTER_OPTIMIZATION_FULL
+        ]
+        state = (
+            "normal"
+            if self.printer_optimization_var.get() == full_label
+            else "disabled"
+        )
+        self.merge_empty_structure_gaps_check.configure(state=state)
+
     def _center_over(self, master: tk.Misc) -> None:
         x = master.winfo_rootx() + (master.winfo_width() - self.winfo_width()) // 2
         y = master.winfo_rooty() + (
@@ -392,6 +504,9 @@ class SettingsDialog(tk.Toplevel):
                 printer_optimization=PRINTER_OPTIMIZATION_IDS[
                     self.printer_optimization_var.get()
                 ],
+                merge_empty_structure_gaps=(
+                    self.merge_empty_structure_gaps_var.get()
+                ),
                 selection_when_pen=self.selection_var.get(),
                 pan_pixels=int(self.pan_pixels_var.get()),
                 fast_pan_multiplier=int(self.fast_multiplier_var.get()),

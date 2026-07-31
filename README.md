@@ -46,9 +46,13 @@ full optimizations are on by default
 
 empty printer structures are removed from large sparse builds
 
+empty gaps inside printer routes are merged by default
+
+blank rows in the thing you draw still print exactly the same
+
 new compact printer bottom removes the old useless blocks
 
-legacy printer mode is still available in settings
+gap merging compact and legacy options are still available in settings
 
 option to keep going past 1000 by 1000
 

@@ -21,6 +21,7 @@ SUPPORTED_PRINTER_OPTIMIZATIONS = (
     PRINTER_OPTIMIZATION_LEGACY,
 )
 DEFAULT_PRINTER_OPTIMIZATION = PRINTER_OPTIMIZATION_FULL
+DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS = True
 
 
 class GenerationCancelled(RuntimeError):
@@ -44,7 +45,9 @@ class PrinterPlan:
     snapshot: DrawingSnapshot
     reset_blocks: int
     optimization_mode: str
+    merge_empty_structure_gaps: bool
     structure_rows: tuple[int, ...]
+    route_row_count: int
     logical_period: int
     storage_copies: int
     storage_period: int
@@ -89,6 +92,40 @@ class PrinterPlan:
     def prunes_empty_structures(self) -> bool:
         return self.optimization_mode == PRINTER_OPTIMIZATION_FULL
 
+    @property
+    def compacts_structure_gaps(self) -> bool:
+        return (
+            self.prunes_empty_structures
+            and self.merge_empty_structure_gaps
+        )
+
+    @property
+    def merged_structure_gap_count(self) -> int:
+        if not self.compacts_structure_gaps:
+            return 0
+        return self.drawing_height - self.route_row_count
+
+    @property
+    def saved_alignment_stages(self) -> int:
+        if not self.compacts_structure_gaps:
+            return 0
+        uncompacted = sum(
+            self.drawing_height - 1 - row
+            for row in self.structure_rows
+        )
+        return uncompacted - self.decoder_stages
+
+    @property
+    def saved_world_columns(self) -> int:
+        return 7 * self.merged_structure_gap_count
+
+    @property
+    def saved_world_rows(self) -> int:
+        if not self.compacts_structure_gaps:
+            return 0
+        uncompacted_height = self.side_capacity + 3 * self.drawing_height + 69
+        return uncompacted_height - self.world_height
+
 
 @dataclass(frozen=True, slots=True)
 class GeneratedLevel:
@@ -122,6 +159,7 @@ def create_plan(
     reset_blocks: int,
     *,
     optimization_mode: str = DEFAULT_PRINTER_OPTIMIZATION,
+    merge_empty_structure_gaps: bool = DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS,
 ) -> PrinterPlan:
     if reset_blocks < 0:
         raise ValueError("Reset blocks cannot be negative.")
@@ -129,6 +167,8 @@ def create_plan(
         raise ValueError(
             f"Unsupported printer optimization mode: {optimization_mode}"
         )
+    if not isinstance(merge_empty_structure_gaps, bool):
+        raise ValueError("Merge empty structure gaps must be on or off.")
 
     rows = snapshot.height
     logical_period = snapshot.width + reset_blocks
@@ -136,25 +176,55 @@ def create_plan(
     storage_period = logical_period * copies
     side_capacity = storage_period // 2
 
-    tape_x = storage_period + 15
-    bottom_y = side_capacity + 3 * (rows - 1) + 42
-    output_start_x = tape_x + 7 * rows - 2
-    sink_x = 2 * storage_period + 7 * rows + 16
-    output_first_y = side_capacity + 42
-    world_width = 2 * storage_period + 7 * rows + 26
-    world_height = side_capacity + 3 * rows + 69
-    machine_bounds_width = storage_period + 7 * rows + 3
-    machine_bounds_height = side_capacity + 3 * rows
-
     row_map = snapshot.row_map()
+    if not row_map:
+        raise ValueError("A printer plan requires at least one drawn block.")
     if optimization_mode == PRINTER_OPTIMIZATION_FULL:
         structure_rows = tuple(sorted(row_map))
     else:
         structure_rows = tuple(range(rows))
+    pile_count = len(structure_rows)
+    compact_structure_gaps = (
+        optimization_mode == PRINTER_OPTIMIZATION_FULL
+        and merge_empty_structure_gaps
+    )
+    route_row_count = pile_count if compact_structure_gaps else rows
+    layout_slots = (
+        tuple(range(pile_count))
+        if compact_structure_gaps
+        else structure_rows
+    )
+    alignment_stages = tuple(
+        route_row_count - 1 - slot for slot in layout_slots
+    )
+
+    tape_x = storage_period + 15
+    output_first_y = side_capacity + 42
+    pile_bottoms = tuple(
+        output_first_y
+        + rows
+        - 1
+        - source_row
+        + 2 * stages
+        for source_row, stages in zip(structure_rows, alignment_stages)
+    )
+    bottom_y = max(pile_bottoms)
+    output_start_x = tape_x + 7 * route_row_count - 2
+    sink_x = 2 * storage_period + 7 * route_row_count + 16
+    world_width = 2 * storage_period + 7 * route_row_count + 26
+    world_height = bottom_y + 30
+    machine_bounds_width = storage_period + 7 * route_row_count + 3
+    machine_bounds_height = (
+        side_capacity + max(pile_bottoms) - min(pile_bottoms) + 3
+    )
+
     pile_stats: list[StoragePileStats] = []
     loaded_storage_blocks = 0
-    for pile_number, row in enumerate(structure_rows, start=1):
-        phase = (side_capacity - 1 - 5 * row) % storage_period
+    for pile_number, (row, slot) in enumerate(
+        zip(structure_rows, layout_slots),
+        start=1,
+    ):
+        phase = (side_capacity - 1 - 5 * slot) % storage_period
         left_loaded = 0
         right_loaded = 0
         for copy in range(copies):
@@ -184,8 +254,7 @@ def create_plan(
             )
         )
 
-    pile_count = len(structure_rows)
-    decoder_stages = sum(rows - 1 - row for row in structure_rows)
+    decoder_stages = sum(alignment_stages)
     legacy_tail_cells = (
         4 * (rows - 1)
         if optimization_mode == PRINTER_OPTIMIZATION_LEGACY
@@ -204,7 +273,7 @@ def create_plan(
     )
 
     fingerprint_payload = {
-        "schema": 2,
+        "schema": 3,
         "rows": snapshot.rows,
         "width": snapshot.width,
         "height": snapshot.height,
@@ -212,7 +281,9 @@ def create_plan(
         "logical_period": logical_period,
         "storage_period": storage_period,
         "optimization_mode": optimization_mode,
+        "merge_empty_structure_gaps": merge_empty_structure_gaps,
         "structure_rows": structure_rows,
+        "route_row_count": route_row_count,
     }
     fingerprint = hashlib.sha256(
         json.dumps(
@@ -226,7 +297,9 @@ def create_plan(
         snapshot=snapshot,
         reset_blocks=reset_blocks,
         optimization_mode=optimization_mode,
+        merge_empty_structure_gaps=merge_empty_structure_gaps,
         structure_rows=structure_rows,
+        route_row_count=route_row_count,
         logical_period=logical_period,
         storage_copies=copies,
         storage_period=storage_period,
@@ -246,7 +319,7 @@ def create_plan(
         fixed_machine_cells=fixed_machine_cells,
         loaded_storage_blocks=loaded_storage_blocks,
         total_machine_cells=total_machine_cells,
-        first_complete_tick=logical_period + 7 * rows - 6,
+        first_complete_tick=logical_period + 7 * route_row_count - 6,
         oversized=oversized,
         piles=tuple(pile_stats),
         fingerprint=fingerprint,
@@ -399,6 +472,7 @@ def generate_level(
     drawing_rows = plan.drawing_height
     structure_rows = plan.structure_rows
     structure_count = len(structure_rows)
+    route_row_count = plan.route_row_count
     storage_period = plan.storage_period
     side_capacity = plan.side_capacity
     row_map = plan.snapshot.row_map()
@@ -428,9 +502,17 @@ def generate_level(
     report(0.01, "Planning storage piles")
     for pile_index, row in enumerate(structure_rows):
         cancelled()
-        left = plan.tape_x + 5 * row
+        slot = pile_index if plan.compacts_structure_gaps else row
+        stages = route_row_count - 1 - slot
+        left = plan.tape_x + 5 * slot
         right = left + 2
-        bottom = plan.bottom_y - 3 * row
+        bottom = (
+            plan.output_first_y
+            + drawing_rows
+            - 1
+            - row
+            + 2 * stages
+        )
         top = bottom - side_capacity
 
         if (
@@ -453,7 +535,7 @@ def generate_level(
         put(right, bottom + 1, 52)
         put(left + 4, bottom + 1, 2)
 
-        phase = (side_capacity - 1 - 5 * row) % storage_period
+        phase = (side_capacity - 1 - 5 * slot) % storage_period
         for copy in range(plan.storage_copies):
             copy_offset = copy * plan.logical_period
             for source_x in row_map.get(row, ()):
@@ -481,31 +563,26 @@ def generate_level(
     report(0.52, "Building row-alignment structures")
     decoder_total = max(1, plan.decoder_stages)
     decoder_done = 0
-    structure_row_set = set(structure_rows)
-    for decoder_row in range(drawing_rows - 1):
+    for pile_index, row in enumerate(structure_rows):
         cancelled()
-        for column in range((drawing_rows - 1) - decoder_row):
-            source_row = drawing_rows - 2 - decoder_row - column
-            if source_row not in structure_row_set:
-                continue
-            generator_x = (
-                plan.tape_x
-                + 5 * drawing_rows
-                + 1
-                + 2 * decoder_row
-                + column
-            )
-            generator_y = (
-                plan.bottom_y
-                - 3 * drawing_rows
-                + 5
-                + decoder_row
-                + 3 * column
-            )
+        slot = pile_index if plan.compacts_structure_gaps else row
+        stages = route_row_count - 1 - slot
+        pile_left = plan.tape_x + 5 * slot
+        pile_bottom = (
+            plan.output_first_y
+            + drawing_rows
+            - 1
+            - row
+            + 2 * stages
+        )
+        first_generator_x = pile_left + 5 + 6 * stages
+        for stage in range(stages):
+            generator_x = first_generator_x + stage
+            generator_y = pile_bottom - 1 - 2 * stage
             put(generator_x, generator_y, 18)
             put(generator_x + 1, generator_y + 1, 16)
             decoder_done += 1
-        if decoder_row % 16 == 0 or decoder_row == drawing_rows - 2:
+        if pile_index % 16 == 0 or pile_index == structure_count - 1:
             report(
                 0.52 + 0.28 * (decoder_done / decoder_total),
                 f"Aligning output rows {decoder_done:,}/{decoder_total:,}",

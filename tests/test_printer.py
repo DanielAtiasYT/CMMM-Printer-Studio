@@ -175,15 +175,30 @@ class PrinterPlanningTests(unittest.TestCase):
         self.assertEqual(full.structure_rows, (0, 999))
         self.assertEqual(full.pile_count, 2)
         self.assertEqual(full.skipped_structure_count, 998)
-        self.assertEqual(full.decoder_stages, 999)
-        self.assertEqual(full.fixed_machine_cells, 2_020)
+        self.assertEqual(full.route_row_count, 2)
+        self.assertEqual(full.merged_structure_gap_count, 998)
+        self.assertEqual(full.decoder_stages, 1)
+        self.assertEqual(full.saved_alignment_stages, 998)
+        self.assertEqual(full.saved_world_columns, 6_986)
+        self.assertEqual(full.saved_world_rows, 1_996)
+        self.assertEqual(full.fixed_machine_cells, 24)
         self.assertEqual(compact.pile_count, 1_000)
+        self.assertEqual(compact.route_row_count, 1_000)
         self.assertEqual(compact.decoder_stages, 499_500)
         self.assertEqual(compact.fixed_machine_cells, 1_010_000)
         self.assertLess(
             full.fixed_machine_cells,
-            compact.fixed_machine_cells // 400,
+            compact.fixed_machine_cells // 40_000,
         )
+
+    def test_gap_compaction_requires_a_boolean_setting(self) -> None:
+        snapshot = snapshot_from_rows(["1", "0", "1"])
+        with self.assertRaisesRegex(ValueError, "must be on or off"):
+            create_plan(
+                snapshot,
+                0,
+                merge_empty_structure_gaps="yes",  # type: ignore[arg-type]
+            )
 
     def test_translation_and_insertion_order_do_not_change_output(self) -> None:
         rows = ["10001", "00100", "01110"]
@@ -369,9 +384,13 @@ class PrinterGenerationTests(unittest.TestCase):
         self.assertEqual(full.structure_rows, (0, 2, 4))
         self.assertEqual(full.pile_count, 3)
         self.assertEqual(full.skipped_structure_count, 2)
-        self.assertEqual(full.decoder_stages, 6)
-        self.assertEqual(full.fixed_machine_cells, 45)
-        self.assertEqual(full.total_machine_cells, 51)
+        self.assertTrue(full.compacts_structure_gaps)
+        self.assertEqual(full.route_row_count, 3)
+        self.assertEqual(full.merged_structure_gap_count, 2)
+        self.assertEqual(full.decoder_stages, 3)
+        self.assertEqual(full.saved_alignment_stages, 3)
+        self.assertEqual(full.fixed_machine_cells, 39)
+        self.assertEqual(full.total_machine_cells, 45)
         self.assertEqual(compact.pile_count, 5)
         self.assertEqual(compact.fixed_machine_cells, 75)
         self.assertEqual(compact.total_machine_cells, 81)
@@ -386,31 +405,28 @@ class PrinterGenerationTests(unittest.TestCase):
             generate_level(compact).code_characters,
         )
 
-        skipped_row = 1
-        skipped_left = full.tape_x + 5 * skipped_row
-        skipped_bottom = full.bottom_y - 3 * skipped_row
-        skipped_top = skipped_bottom - full.side_capacity
-        self.assertEqual(values[(skipped_top - 1) * width + skipped_left], 72)
-
         active_row = 2
-        active_left = full.tape_x + 5 * active_row
-        active_bottom = full.bottom_y - 3 * active_row
+        active_slot = full.structure_rows.index(active_row)
+        active_stages = full.route_row_count - 1 - active_slot
+        active_left = full.tape_x + 5 * active_slot
+        active_bottom = (
+            full.output_first_y
+            + full.drawing_height
+            - 1
+            - active_row
+            + 2 * active_stages
+        )
         active_top = active_bottom - full.side_capacity
         self.assertEqual(values[(active_top - 1) * width + active_left], 16)
 
-        skipped_decoder_x = full.tape_x + 5 * 5 + 1 + 2
-        skipped_decoder_y = full.bottom_y - 3 * 5 + 5 + 6
-        self.assertEqual(
-            values[skipped_decoder_y * width + skipped_decoder_x],
-            72,
-        )
-        active_decoder_x = full.tape_x + 5 * 5 + 1 + 1
-        active_decoder_y = full.bottom_y - 3 * 5 + 5 + 3
+        active_decoder_x = active_left + 5 + 6 * active_stages
+        active_decoder_y = active_bottom - 1
         self.assertEqual(
             values[active_decoder_y * width + active_decoder_x],
             18,
         )
 
+        skipped_row = 1
         skipped_output_row = full.drawing_height - 1 - skipped_row
         active_output_row = full.drawing_height - 1 - active_row
         self.assertEqual(
@@ -446,6 +462,110 @@ class PrinterGenerationTests(unittest.TestCase):
                     for row in range(full.drawing_height)
                 ]
                 self.assertEqual(actual, expected)
+
+    def test_disabling_gap_compaction_preserves_the_previous_full_layout(
+        self,
+    ) -> None:
+        rows = ["10001", "00000", "00100", "00000", "01110"]
+        snapshot = snapshot_from_rows(rows)
+        merged = create_plan(snapshot, 3)
+        spaced = create_plan(
+            snapshot,
+            3,
+            merge_empty_structure_gaps=False,
+        )
+
+        self.assertTrue(merged.compacts_structure_gaps)
+        self.assertFalse(spaced.compacts_structure_gaps)
+        self.assertEqual(spaced.route_row_count, 5)
+        self.assertEqual(spaced.decoder_stages, 6)
+        self.assertEqual(spaced.fixed_machine_cells, 45)
+        self.assertEqual(spaced.total_machine_cells, 51)
+        self.assertEqual((spaced.world_width, spaced.world_height), (77, 88))
+        self.assertEqual(spaced.first_complete_tick, 37)
+        spaced_level = generate_level(spaced)
+        self.assertEqual(
+            spaced_level.sha256,
+            "CA0A03C6B2FAC44323C6B97252AA1D34FA62F033BE8CCDFE1D889CD3FC6E520D",
+        )
+
+        merged_level = generate_level(merged)
+        self.assertLess(merged.world_width, spaced.world_width)
+        self.assertLess(merged.world_height, spaced.world_height)
+        self.assertLess(merged.decoder_stages, spaced.decoder_stages)
+        self.assertLess(
+            merged_level.code_characters,
+            spaced_level.code_characters,
+        )
+        self.assertNotEqual(merged.fingerprint, spaced.fingerprint)
+
+        expected = [row + "000" for row in rows][::-1]
+        for plan, generated in ((merged, merged_level), (spaced, spaced_level)):
+            width, height, values = decode_v3(generated.code)
+            simulation = ExactCmmmSimulation(values, width, height)
+            topology = simulation.fixed_topology()
+            checkpoints = {
+                plan.first_complete_tick + multiple * plan.logical_period
+                for multiple in range(3)
+            }
+            for tick in range(1, max(checkpoints) + 1):
+                simulation.step()
+                self.assertEqual(simulation.fixed_topology(), topology)
+                if tick in checkpoints:
+                    actual = [
+                        simulation.mover_row(
+                            plan.output_first_y + row,
+                            plan.output_start_x,
+                            plan.output_start_x + plan.logical_period,
+                        )
+                        for row in range(plan.drawing_height)
+                    ]
+                    self.assertEqual(actual, expected)
+
+    def test_gap_compaction_prevents_extreme_live_mover_paths(self) -> None:
+        height = 30
+        snapshot = snapshot_from_rows(
+            ["1", *("0" for _ in range(height - 2)), "1"]
+        )
+        merged = create_plan(snapshot, 0)
+        spaced = create_plan(
+            snapshot,
+            0,
+            merge_empty_structure_gaps=False,
+        )
+
+        self.assertEqual((merged.world_width, merged.world_height), (48, 105))
+        self.assertEqual((spaced.world_width, spaced.world_height), (244, 161))
+        self.assertEqual(merged.decoder_stages, 1)
+        self.assertEqual(spaced.decoder_stages, 29)
+
+        peak_live_movers: dict[bool, int] = {}
+        for merge_enabled, plan in ((True, merged), (False, spaced)):
+            generated = generate_level(plan)
+            width, decoded_height, values = decode_v3(generated.code)
+            simulation = ExactCmmmSimulation(values, width, decoded_height)
+            peak = 0
+            final_tick = (
+                plan.first_complete_tick + 2 * plan.logical_period
+            )
+            for _tick in range(1, final_tick + 1):
+                simulation.step()
+                peak = max(
+                    peak,
+                    sum(
+                        1
+                        for cell in simulation.cells
+                        if not cell.deleted and cell.cell_type == 3
+                    ),
+                )
+            peak_live_movers[merge_enabled] = peak
+
+        self.assertEqual(peak_live_movers[True], 27)
+        self.assertEqual(peak_live_movers[False], 279)
+        self.assertLess(
+            peak_live_movers[True] * 8,
+            peak_live_movers[False],
+        )
 
     def test_cancel_and_progress_callback(self) -> None:
         plan = create_plan(snapshot_from_rows(["101", "010"]), 2)
