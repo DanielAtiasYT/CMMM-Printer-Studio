@@ -1056,6 +1056,51 @@ class TkSmokeTests(unittest.TestCase):
         self.assertEqual(str(app.generate_button["state"]), "normal")
         self.assertIn("plan updated", app.state_var.get())
 
+    def test_saving_gap_merge_immediately_rebuilds_the_full_plan(self) -> None:
+        spaced_settings = AppSettings(
+            printer_optimization=PRINTER_OPTIMIZATION_FULL,
+            merge_empty_structure_gaps=False,
+        )
+        app = self.make_app(spaced_settings)
+        self.add_pixels(app, {(0, 0), (0, 20)})
+        app._refresh_plan()
+        assert app.current_plan is not None
+        spaced_width = app.current_plan.world_width
+        spaced_fingerprint = app.current_plan.fingerprint
+        app.generated = generate_level(app.current_plan)
+        app._update_action_states()
+        self.assertEqual(str(app.copy_button["state"]), "normal")
+
+        merged_settings = AppSettings(
+            printer_optimization=PRINTER_OPTIMIZATION_FULL,
+            merge_empty_structure_gaps=True,
+        )
+        with (
+            patch(
+                "cmmm_printer_studio.app.SettingsDialog.ask",
+                return_value=merged_settings,
+            ),
+            patch(
+                "cmmm_printer_studio.app.save_settings",
+                return_value=merged_settings,
+            ),
+        ):
+            app.show_settings()
+
+        self.assertIsNone(app.generated)
+        assert app.current_plan is not None
+        self.assertTrue(app.current_plan.compacts_structure_gaps)
+        self.assertEqual(app.current_plan.route_row_count, 2)
+        self.assertEqual(app.current_plan.merged_structure_gap_count, 19)
+        self.assertLess(app.current_plan.world_width, spaced_width)
+        self.assertNotEqual(
+            app.current_plan.fingerprint,
+            spaced_fingerprint,
+        )
+        self.assertEqual(str(app.copy_button["state"]), "disabled")
+        self.assertEqual(str(app.generate_button["state"]), "normal")
+        self.assertIn("plan updated", app.state_var.get())
+
     def test_oversize_warning_is_deferred_until_generate(self) -> None:
         app = self.make_app()
         self.add_pixels(app, {(0, 0), (483, 0)})
@@ -1110,6 +1155,9 @@ class TkSmokeTests(unittest.TestCase):
         self.assertIn("Drawing size", overview)
         self.assertIn("Full optimizations", overview)
         self.assertIn("Skipped empty structures", overview)
+        self.assertIn("Merge empty gaps", overview)
+        self.assertIn("Physical route rows", overview)
+        self.assertIn("Alignment stages saved", overview)
         self.assertIn(f"{plan.world_width:,}", overview)
         self.assertIn("Plan fingerprint", overview)
         self.assertIn(f"{generated.code_characters:,}", code_info)

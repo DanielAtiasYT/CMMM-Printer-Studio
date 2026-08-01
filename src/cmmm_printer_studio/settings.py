@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .printer import (
+    DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS,
     DEFAULT_PRINTER_OPTIMIZATION,
     PRINTER_OPTIMIZATION_COMPACT,
     PRINTER_OPTIMIZATION_FULL,
@@ -51,6 +52,7 @@ DEFAULT_TEXT_LINE_SPACING = DEFAULT_LINE_SPACING
 class AppSettings:
     output_format: str = "V3"
     printer_optimization: str = DEFAULT_PRINTER_OPTIMIZATION
+    merge_empty_structure_gaps: bool = DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS
     selection_when_pen: str = SELECTION_CLEAR
     pan_pixels: int = 48
     fast_pan_multiplier: int = 4
@@ -69,6 +71,11 @@ class AppSettings:
             self.printer_optimization
             if self.printer_optimization in SUPPORTED_PRINTER_OPTIMIZATIONS
             else DEFAULT_PRINTER_OPTIMIZATION
+        )
+        merge_empty_structure_gaps = (
+            self.merge_empty_structure_gaps
+            if isinstance(self.merge_empty_structure_gaps, bool)
+            else DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS
         )
         selection_when_pen = (
             self.selection_when_pen
@@ -93,6 +100,7 @@ class AppSettings:
         return AppSettings(
             output_format=output_format,
             printer_optimization=printer_optimization,
+            merge_empty_structure_gaps=merge_empty_structure_gaps,
             selection_when_pen=selection_when_pen,
             pan_pixels=pan_pixels,
             fast_pan_multiplier=fast_pan_multiplier,
@@ -123,6 +131,10 @@ def load_settings(path: Path | None = None) -> AppSettings:
                     "printer_optimization",
                     DEFAULT_PRINTER_OPTIMIZATION,
                 )
+            ),
+            merge_empty_structure_gaps=raw.get(
+                "merge_empty_structure_gaps",
+                DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS,
             ),
             selection_when_pen=str(
                 raw.get("selection_when_pen", SELECTION_CLEAR)
