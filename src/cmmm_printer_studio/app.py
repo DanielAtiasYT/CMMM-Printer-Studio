@@ -8,7 +8,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import __author__, __version__
+from . import __version__
 from .canvas_view import InfiniteCanvas
 from .dialogs import (
     AboutDialog,
@@ -39,7 +39,7 @@ from .settings import (
 from .text_dialogs import SettingsDialog, TextEntryDialog
 
 
-APP_NAME = "CMMM Printer Studio"
+APP_NAME = f"CMMM Printer Studio {__version__}"
 OPEN_PROJECT_FILE_TYPES = [
     ("CMMM Printer Studio project", f"*{PROJECT_EXTENSION}"),
     ("Older Printer Studio project", f"*{LEGACY_PROJECT_EXTENSION}"),
