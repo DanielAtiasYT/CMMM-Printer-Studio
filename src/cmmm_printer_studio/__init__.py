@@ -1,4 +1,6 @@
 """CMMM Printer Studio."""
 
-__version__ = "1.4.2"
+VERSION_NUMBER = "1.4.4"
+RELEASE_CHANNEL = "Beta"
+__version__ = f"{VERSION_NUMBER} {RELEASE_CHANNEL}"
 __author__ = "DanielAtias"

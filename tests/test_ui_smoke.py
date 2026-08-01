@@ -8,9 +8,14 @@ from unittest.mock import patch
 
 from test_support import SOURCE_ROOT  # noqa: F401
 
+from cmmm_printer_studio import __version__
 from cmmm_printer_studio.app import APP_NAME, PrinterStudioApp
 from cmmm_printer_studio.canvas_view import SelectionClipboard
-from cmmm_printer_studio.dialogs import NerdInfoDialog, OversizeDialog
+from cmmm_printer_studio.dialogs import (
+    AboutDialog,
+    NerdInfoDialog,
+    OversizeDialog,
+)
 from cmmm_printer_studio.model import Bounds, PixelCommand
 from cmmm_printer_studio.printer import (
     PRINTER_OPTIMIZATION_FULL,
@@ -99,6 +104,7 @@ class TkSmokeTests(unittest.TestCase):
     def test_main_window_builds_and_live_plan_updates(self) -> None:
         app = self.make_app()
         self.root.update_idletasks()
+        self.assertEqual(APP_NAME, f"CMMM Printer Studio {__version__}")
         self.assertIn(APP_NAME, self.root.title())
         self.assertEqual(app.tool_var.get(), "draw")
         self.assertEqual(app.canvas.tool, "draw")
@@ -129,6 +135,21 @@ class TkSmokeTests(unittest.TestCase):
         self.assertEqual(app.canvas.tool, "select")
         app.select_tool("draw")
         self.assertEqual(app.canvas.tool, "draw")
+
+    def test_about_dialog_shows_exact_beta_version(self) -> None:
+        dialog = AboutDialog(self.root)
+        try:
+            labels = [
+                str(widget["text"])
+                for widget in descendants(dialog)
+                if isinstance(widget, tk.Label)
+            ]
+            self.assertIn(
+                f"Version {__version__}\n\nCreated by DanielAtias.",
+                labels,
+            )
+        finally:
+            dialog.destroy()
 
     def test_primary_actions_fit_at_minimum_window_size(self) -> None:
         app = self.make_app()
