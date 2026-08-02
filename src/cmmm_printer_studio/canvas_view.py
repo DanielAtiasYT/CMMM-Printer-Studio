@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import math
 import tkinter as tk
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from .cmmm_sprites import (
+    ExactCmmmSpritePackError,
+    load_exact_cmmm_sprite_pack,
+)
 from .model import (
     CHUNK_SIZE,
     Bounds,
@@ -58,6 +63,8 @@ class InfiniteCanvas(tk.Canvas):
     YELLOW = "#FFD84A"
     RESET_GREEN = "#79E39B"
     SELECTION = "#FF8CE8"
+    MAX_MOVER_SPRITE_CACHE_ITEMS = 32
+    MAX_DETAILED_CELL_ITEMS = 16_000
 
     def __init__(
         self,
@@ -100,6 +107,7 @@ class InfiniteCanvas(tk.Canvas):
         self._placement_target: tuple[int, int] | None = None
         self._placement_offset = (0, 0)
         self._move_source_pixels: frozenset[tuple[int, int]] = frozenset()
+        self._move_source_chunk_masks: dict[tuple[int, int], int] = {}
 
         self._render_pending = False
         self._initialized = False
@@ -111,6 +119,9 @@ class InfiniteCanvas(tk.Canvas):
         self._stroke_before: dict[tuple[int, int], bool] = {}
         self._stroke_after: dict[tuple[int, int], bool] = {}
         self._last_cell: tuple[int, int] | None = None
+        self._mover_sprite_source: tk.PhotoImage | None = None
+        self._mover_sprite_cache: OrderedDict[int, tk.PhotoImage] = OrderedDict()
+        self._load_exact_mover_sprite()
 
         self.bind("<Configure>", self._on_configure)
         self.bind("<ButtonPress-1>", self._on_left_press)
@@ -134,6 +145,61 @@ class InfiniteCanvas(tk.Canvas):
         self.bind("<KeyPress-Delete>", self._keyboard_erase)
         self.bind("<KeyPress-BackSpace>", self._keyboard_erase)
         self.bind("<KeyPress-Escape>", self._cancel_selection_action)
+
+    def _load_exact_mover_sprite(self) -> None:
+        """Load CMMM's original right-facing Mover from the user's game."""
+
+        self._mover_sprite_source = None
+        self._mover_sprite_cache.clear()
+        try:
+            pack = load_exact_cmmm_sprite_pack()
+            source = tk.PhotoImage(master=self, file=str(pack.path_for(3)))
+            if (source.width(), source.height()) != (16, 16):
+                raise tk.TclError("CMMM mover.png did not load as a 16 x 16 image")
+        except (ExactCmmmSpritePackError, OSError, tk.TclError):
+            # The editor stays usable before CMMM has created its Default pack.
+            # In that case the existing blue square remains as a clear fallback.
+            return
+        self._mover_sprite_source = source
+
+    def _scaled_mover_sprite(self) -> tk.PhotoImage | None:
+        """Return a cached nearest-neighbour Mover at the current cell size."""
+
+        source = self._mover_sprite_source
+        if source is None:
+            return None
+        size = max(1, int(round(self.zoom)))
+        cached = self._mover_sprite_cache.get(size)
+        if cached is not None:
+            self._mover_sprite_cache.move_to_end(size)
+            return cached
+        scaled = source.zoom(size, size).subsample(16, 16)
+        self._mover_sprite_cache[size] = scaled
+        if len(self._mover_sprite_cache) > self.MAX_MOVER_SPRITE_CACHE_ITEMS:
+            self._mover_sprite_cache.popitem(last=False)
+        return scaled
+
+    def _draw_exact_mover(
+        self,
+        x: int,
+        y: int,
+        *,
+        tags: tuple[str, ...],
+    ) -> bool:
+        """Draw one exact right-facing Mover and report if it was available."""
+
+        image = self._scaled_mover_sprite()
+        if image is None:
+            return False
+        left, top = self.world_to_screen(x, y)
+        right, bottom = self.world_to_screen(x + 1, y + 1)
+        self.create_image(
+            (left + right) / 2,
+            (top + bottom) / 2,
+            image=image,
+            tags=tags,
+        )
+        return True
 
     def set_bitmap(self, bitmap: SparseBitmap) -> None:
         self.bitmap = bitmap
@@ -269,7 +335,7 @@ class InfiniteCanvas(tk.Canvas):
         self._placement_payload = payload
         self._placement_target = self.keyboard_cursor
         self._placement_offset = (0, 0)
-        self._move_source_pixels = frozenset()
+        self._set_move_source_pixels(())
         self.selection_visible = True
         self.focus_set()
         self.schedule_render()
@@ -297,7 +363,7 @@ class InfiniteCanvas(tk.Canvas):
         self._placement_offset = (0, 0)
         self.keyboard_cursor = self._placement_target
         self._on_cursor(*self.keyboard_cursor)
-        self._move_source_pixels = source_pixels
+        self._set_move_source_pixels(source_pixels)
         self.selection_visible = True
         self.focus_set()
         self.schedule_render()
@@ -427,6 +493,25 @@ class InfiniteCanvas(tk.Canvas):
     def _notify_selection_changed(self) -> None:
         self._on_selection_changed()
 
+    def _set_move_source_pixels(
+        self,
+        pixels: Iterable[tuple[int, int]],
+    ) -> None:
+        """Retain move sources plus chunk masks used by zoomed-out LOD."""
+
+        source_pixels = frozenset(pixels)
+        chunk_masks: dict[tuple[int, int], int] = {}
+        for x, y in source_pixels:
+            chunk_x = x // CHUNK_SIZE
+            chunk_y = y // CHUNK_SIZE
+            local_x = x - chunk_x * CHUNK_SIZE
+            local_y = y - chunk_y * CHUNK_SIZE
+            bit = local_y * CHUNK_SIZE + local_x
+            key = (chunk_x, chunk_y)
+            chunk_masks[key] = chunk_masks.get(key, 0) | (1 << bit)
+        self._move_source_pixels = source_pixels
+        self._move_source_chunk_masks = chunk_masks
+
     def schedule_render(self) -> None:
         if self._render_pending:
             return
@@ -483,7 +568,7 @@ class InfiniteCanvas(tk.Canvas):
         self.create_text(
             center_x,
             center_y + 18,
-            text="Left-drag to place blue blocks  •  Mouse wheel to zoom",
+            text="Left-drag to place Mover blocks  •  Mouse wheel to zoom",
             fill="#8797A7",
             font=("Segoe UI", 10),
         )
@@ -535,12 +620,31 @@ class InfiniteCanvas(tk.Canvas):
             )
 
     def _draw_pixels(self, visible: Bounds) -> None:
-        if self.zoom >= 2.5:
+        detailed = self.zoom >= 2.5
+        if detailed:
+            visible_items = 0
+            for chunk_x, chunk_y, mask in self.bitmap.iter_chunks(visible):
+                mask &= ~self._move_source_chunk_masks.get(
+                    (chunk_x, chunk_y),
+                    0,
+                )
+                visible_items += mask.bit_count()
+                if visible_items > self.MAX_DETAILED_CELL_ITEMS:
+                    detailed = False
+                    break
+
+        if detailed:
             inset = 1 if self.zoom >= 8 else 0
             for x, y in self.bitmap.iter_pixels(visible):
                 if (
                     self._placement_mode == "move"
                     and (x, y) in self._move_source_pixels
+                ):
+                    continue
+                if self._draw_exact_mover(
+                    x,
+                    y,
+                    tags=("drawing-pixel", "mover-sprite"),
                 ):
                     continue
                 left, top = self.world_to_screen(x, y)
@@ -553,12 +657,17 @@ class InfiniteCanvas(tk.Canvas):
                     fill=self.PIXEL,
                     outline=self.PIXEL_EDGE if self.zoom >= 12 else self.PIXEL,
                     width=1,
+                    tags=("drawing-pixel", "mover-fallback"),
                 )
             return
 
         # At very low zoom, a chunk summary avoids creating hundreds of
         # thousands of sub-pixel canvas objects.
         for chunk_x, chunk_y, mask in self.bitmap.iter_chunks(visible):
+            mask &= ~self._move_source_chunk_masks.get(
+                (chunk_x, chunk_y),
+                0,
+            )
             density = mask.bit_count() / (CHUNK_SIZE * CHUNK_SIZE)
             if density <= 0:
                 continue
@@ -579,6 +688,7 @@ class InfiniteCanvas(tk.Canvas):
                 fill=color,
                 outline=self.PIXEL,
                 width=1,
+                tags=("drawing-lod",),
             )
 
     def _draw_boundary(self) -> None:
@@ -706,17 +816,24 @@ class InfiniteCanvas(tk.Canvas):
             y = target_y + offset_y
             if not visible.contains(x, y):
                 continue
+            if self._draw_exact_mover(
+                x,
+                y,
+                tags=("placement-preview", "placement-mover", "mover-sprite"),
+            ):
+                continue
             cell_left, cell_top = self.world_to_screen(x, y)
             cell_right, cell_bottom = self.world_to_screen(x + 1, y + 1)
+            inset = max(0.5, min(2.0, self.zoom / 8))
             self.create_rectangle(
-                cell_left + 2,
-                cell_top + 2,
-                cell_right - 2,
-                cell_bottom - 2,
+                cell_left + inset,
+                cell_top + inset,
+                cell_right - inset,
+                cell_bottom - inset,
                 fill="#255E3F",
                 outline=self.RESET_GREEN,
-                width=2,
-                tags=("placement-preview",),
+                width=max(1.0, min(2.0, self.zoom / 4)),
+                tags=("placement-preview", "placement-mover", "mover-fallback"),
             )
 
     def _draw_keyboard_cursor(self) -> None:
@@ -940,7 +1057,7 @@ class InfiniteCanvas(tk.Canvas):
         self._placement_payload = None
         self._placement_target = None
         self._placement_offset = (0, 0)
-        self._move_source_pixels = frozenset()
+        self._set_move_source_pixels(())
         self.schedule_render()
         if notify:
             self._notify_selection_changed()

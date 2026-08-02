@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 4, 7, 0),
-    prodvers=(1, 4, 7, 0),
+    filevers=(1, 4, 8, 0),
+    prodvers=(1, 4, 8, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -20,7 +20,7 @@ VSVersionInfo(
               "FileDescription",
               "Draw pixel art and generate complete CMMM printer levels."
             ),
-            StringStruct("FileVersion", "1.4.7 Beta"),
+            StringStruct("FileVersion", "1.4.8 Beta"),
             StringStruct("InternalName", "CMMM Printer Studio"),
             StringStruct(
               "LegalCopyright",
@@ -31,7 +31,7 @@ VSVersionInfo(
               "CMMM Printer Studio.exe"
             ),
             StringStruct("ProductName", "CMMM Printer Studio"),
-            StringStruct("ProductVersion", "1.4.7 Beta")
+            StringStruct("ProductVersion", "1.4.8 Beta")
           ]
         )
       ]

@@ -20,7 +20,7 @@ the source is here too so you can check it yourself
 
 ## status
 
-current version `1.4.7 Beta`
+current version `1.4.8 Beta`
 
 still working on speed for huge printers and fixing stuff
 
@@ -47,6 +47,8 @@ switch between smaller laggier and less laggy larger printer designs
 open a full printer preview and watch the machine print tick by tick
 
 printer preview uses the actual original icons from your installed cmmm game
+
+editor blocks use the actual right facing mover icon from your installed cmmm game
 
 printer blocks move smoothly and keep running after the first print
 
@@ -140,7 +142,7 @@ no extra runtime packages
 
 not official or connected to the cmmm developers
 
-cmmm icons are not included the preview reads them from your own cmmm install
+cmmm icons are not included the editor and preview read them from your own cmmm install
 
 ## creator
 

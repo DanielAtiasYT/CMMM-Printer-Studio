@@ -360,6 +360,144 @@ class TkSmokeTests(unittest.TestCase):
                     3.0,
                 )
 
+    def test_editor_and_held_placement_render_right_facing_mover_sprites(
+        self,
+    ) -> None:
+        app = self.make_app()
+        source = tk.PhotoImage(master=app.canvas, width=16, height=16)
+        source.put("#16448f", to=(0, 0, 16, 16))
+        source.put("#ffffff", to=(15, 8))
+        source.put("#ff0000", to=(0, 8))
+        app.canvas._mover_sprite_source = source
+        app.canvas._mover_sprite_cache.clear()
+        # Smoke tests keep the root withdrawn, so its canvas is only 1x1.
+        # Put the origin inside that tiny viewport before asserting item tags.
+        app.canvas.pan_x = 0.0
+        app.canvas.pan_y = 0.0
+
+        self.add_pixels(app, {(0, 0), (2, 0)})
+        app.canvas.render()
+        drawn = app.canvas.find_withtag("drawing-pixel")
+        self.assertEqual(len(drawn), 2)
+        self.assertTrue(
+            all(app.canvas.type(item) == "image" for item in drawn)
+        )
+        self.assertTrue(
+            all("mover-sprite" in app.canvas.gettags(item) for item in drawn)
+        )
+
+        # Nearest-neighbour scaling preserves the source's right-facing
+        # orientation; it does not rotate or mirror the editor texture.
+        app.canvas.zoom = 32.0
+        app.canvas._mover_sprite_cache.clear()
+        scaled = app.canvas._scaled_mover_sprite()
+        self.assertIsNotNone(scaled)
+        assert scaled is not None
+        self.assertEqual(scaled.get(31, 16), (255, 255, 255))
+        self.assertEqual(scaled.get(0, 16), (255, 0, 0))
+
+        app.canvas.load_selection_clipboard(2, 1, ((0, 0), (1, 0)))
+        self.assertTrue(app.canvas.begin_paste())
+        app.canvas._placement_target = (0, 1)
+        app.canvas.render()
+        held = app.canvas.find_withtag("placement-mover")
+        self.assertEqual(len(held), 2)
+        self.assertTrue(
+            all(app.canvas.type(item) == "image" for item in held)
+        )
+
+        app.canvas._cancel_placement()
+        app.canvas.selection = Bounds(0, 0, 2, 0)
+        self.assertTrue(app.canvas.begin_move())
+        app.canvas._placement_target = (0, 1)
+        app.canvas.render()
+        moving = app.canvas.find_withtag("placement-mover")
+        self.assertEqual(len(moving), 2)
+        self.assertFalse(app.canvas.find_withtag("drawing-pixel"))
+
+    def test_editor_mover_fallback_and_scaled_cache_stay_bounded(self) -> None:
+        app = self.make_app()
+        app.canvas.pan_x = 0.0
+        app.canvas.pan_y = 0.0
+        app.canvas._mover_sprite_source = None
+        app.canvas._mover_sprite_cache.clear()
+
+        self.add_pixels(app, {(0, 0)})
+        app.canvas.render()
+        drawn = app.canvas.find_withtag("drawing-pixel")
+        self.assertEqual(len(drawn), 1)
+        self.assertEqual(app.canvas.type(drawn[0]), "rectangle")
+        self.assertIn("mover-fallback", app.canvas.gettags(drawn[0]))
+
+        source = tk.PhotoImage(master=app.canvas, width=16, height=16)
+        source.put("#16448f", to=(0, 0, 16, 16))
+        app.canvas._mover_sprite_source = source
+        for size in range(3, 43):
+            app.canvas.zoom = float(size)
+            self.assertIsNotNone(app.canvas._scaled_mover_sprite())
+
+        cache = app.canvas._mover_sprite_cache
+        self.assertEqual(
+            len(cache),
+            app.canvas.MAX_MOVER_SPRITE_CACHE_ITEMS,
+        )
+        self.assertNotIn(3, cache)
+        self.assertIn(42, cache)
+        newest = app.canvas._scaled_mover_sprite()
+        self.assertIs(newest, cache[42])
+
+    def test_editor_starts_with_blue_fallback_when_icon_pack_is_unavailable(
+        self,
+    ) -> None:
+        with patch(
+            "cmmm_printer_studio.canvas_view.load_exact_cmmm_sprite_pack",
+            side_effect=OSError("CMMM pack unavailable"),
+        ):
+            app = self.make_app()
+        self.assertIsNone(app.canvas._mover_sprite_source)
+        self.assertEqual(app.canvas._mover_sprite_cache, {})
+
+    def test_editor_lod_masks_moves_and_caps_detailed_sprite_items(self) -> None:
+        app = self.make_app()
+        app.canvas.pan_x = 0.0
+        app.canvas.pan_y = 0.0
+        source = tk.PhotoImage(master=app.canvas, width=16, height=16)
+        source.put("#16448f", to=(0, 0, 16, 16))
+        app.canvas._mover_sprite_source = source
+        app.canvas._mover_sprite_cache.clear()
+        app.canvas.MAX_DETAILED_CELL_ITEMS = 2
+
+        self.add_pixels(app, {(0, 0), (1, 0), (2, 0)})
+        app.canvas.render()
+        self.assertFalse(app.canvas.find_withtag("mover-sprite"))
+        self.assertTrue(app.canvas.find_withtag("drawing-lod"))
+
+        app.canvas.selection = Bounds(0, 0, 2, 0)
+        self.assertTrue(app.canvas.begin_move())
+        app.canvas.zoom = 2.0
+        app.canvas._placement_target = (0, 1)
+        app.canvas.render()
+        self.assertFalse(app.canvas.find_withtag("drawing-lod"))
+        self.assertTrue(app.canvas.find_withtag("placement-preview"))
+
+    def test_missing_pack_held_preview_is_visible_at_four_pixel_zoom(self) -> None:
+        app = self.make_app()
+        app.canvas.pan_x = 0.0
+        app.canvas.pan_y = 0.0
+        app.canvas.zoom = 4.0
+        app.canvas._mover_sprite_source = None
+        app.canvas._mover_sprite_cache.clear()
+        app.canvas.load_selection_clipboard(1, 1, ((0, 0),))
+        self.assertTrue(app.canvas.begin_paste())
+        app.canvas._placement_target = (0, 0)
+        app.canvas.render()
+
+        held = app.canvas.find_withtag("placement-mover")
+        self.assertEqual(len(held), 1)
+        left, top, right, bottom = app.canvas.coords(held[0])
+        self.assertGreater(right - left, 0)
+        self.assertGreater(bottom - top, 0)
+
     def test_pen_selector_keys_and_selection_visibility_policy(self) -> None:
         app = self.make_app()
         self.add_pixels(app, {(0, 0)})
