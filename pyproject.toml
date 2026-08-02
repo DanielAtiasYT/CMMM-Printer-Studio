@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cmmm-printer-studio"
-version = "1.4.5b0"
+version = "1.4.6b0"
 description = "Draw pixel art and export complete CMMM printer levels."
 authors = [{ name = "DanielAtias" }]
 requires-python = ">=3.11"

@@ -396,7 +396,7 @@ class TkSmokeTests(unittest.TestCase):
         self.assertTrue(app.canvas.selection_visible)
         self.assertEqual(app.selection_toolbar.winfo_manager(), "place")
 
-    def test_wasd_pan_and_ctrl_multiplier(self) -> None:
+    def test_wasd_pan_is_smooth_and_ctrl_changes_speed_mid_hold(self) -> None:
         app = self.make_app(
             AppSettings(
                 pan_pixels=40,
@@ -407,17 +407,38 @@ class TkSmokeTests(unittest.TestCase):
         start_y = app.canvas.pan_y
 
         self.assertEqual(
-            app._pan_shortcut(SimpleNamespace(state=0), 1, 0),
+            app._pan_key_press(SimpleNamespace(state=0), "d"),
             "break",
         )
-        self.assertEqual(app.canvas.pan_x, start_x - 40)
+        # Pressing a key arms the animation loop instead of snapping the view.
+        self.assertEqual(app.canvas.pan_x, start_x)
         self.assertEqual(app.canvas.pan_y, start_y)
+        app._stop_pan_loop()
 
+        app._advance_pan(0.1)
+        self.assertAlmostEqual(app.canvas.pan_x, start_x - 40)
+
+        # Ctrl changes the speed of a key that is already held. The movement
+        # key remains active, so no release or second D press is required.
+        app._pan_control_press(SimpleNamespace(state=0))
+        self.assertEqual(app._pan_keys, {"d"})
+        app._advance_pan(0.1)
+        self.assertAlmostEqual(app.canvas.pan_x, start_x - 160)
+
+        app._pan_control_release(SimpleNamespace(state=0x0004))
+        self.assertEqual(app._pan_keys, {"d"})
+        app._advance_pan(0.05)
+        self.assertAlmostEqual(app.canvas.pan_x, start_x - 180)
         self.assertEqual(
-            app._pan_shortcut(SimpleNamespace(state=0x0004), 0, -1),
+            app._pan_key_release(SimpleNamespace(state=0), "d"),
             "break",
         )
-        self.assertEqual(app.canvas.pan_y, start_y + 120)
+        app._advance_pan(1.0)
+        self.assertAlmostEqual(app.canvas.pan_x, start_x - 180)
+
+        self.assertTrue(self.root.bind_all("<KeyRelease-w>"))
+        self.assertTrue(self.root.bind_all("<KeyPress-Control_L>"))
+        self.assertTrue(self.root.bind_all("<KeyRelease-Control_L>"))
 
         with (
             patch.object(self.root, "focus_get", return_value=app.canvas),
@@ -428,7 +449,65 @@ class TkSmokeTests(unittest.TestCase):
                 "break",
             )
         save.assert_not_called()
-        self.assertEqual(app.canvas.pan_y, start_y)
+        self.assertEqual(app._pan_keys, {"s"})
+        app._stop_pan_loop()
+        app._advance_pan(0.1)
+        self.assertAlmostEqual(app.canvas.pan_y, start_y - 120)
+
+    def test_wasd_pan_normalizes_diagonals_and_stops_on_focus_loss(self) -> None:
+        app = self.make_app(
+            AppSettings(
+                pan_pixels=40,
+                fast_pan_multiplier=3,
+            )
+        )
+        start_x = app.canvas.pan_x
+        start_y = app.canvas.pan_y
+
+        app._pan_key_press(SimpleNamespace(state=0), "w")
+        app._pan_key_press(SimpleNamespace(state=0), "d")
+        app._stop_pan_loop()
+        app._advance_pan(0.1)
+        component = 40 / (2 ** 0.5)
+        self.assertAlmostEqual(app.canvas.pan_x, start_x - component)
+        self.assertAlmostEqual(app.canvas.pan_y, start_y + component)
+
+        app._pan_ctrl_down = True
+        app._ensure_pan_loop()
+        self.assertIsNotNone(app._pan_after_id)
+        app._pan_focus_out(SimpleNamespace())
+        self.assertEqual(app._pan_keys, set())
+        self.assertFalse(app._pan_ctrl_down)
+        self.assertIsNone(app._pan_after_id)
+        stopped = (app.canvas.pan_x, app.canvas.pan_y)
+        app._advance_pan(1.0)
+        self.assertEqual((app.canvas.pan_x, app.canvas.pan_y), stopped)
+
+    def test_wasd_animation_tick_is_time_based_and_caps_long_frames(self) -> None:
+        app = self.make_app(AppSettings(pan_pixels=40))
+        start_x = app.canvas.pan_x
+        app._pan_keys = {"d"}
+        app._pan_last_time = 10.0
+        app._pan_after_id = "completed-frame"
+
+        with (
+            patch(
+                "cmmm_printer_studio.app.time.perf_counter",
+                return_value=10.2,
+            ),
+            patch.object(
+                self.root,
+                "after",
+                return_value="next-frame",
+            ) as schedule,
+        ):
+            app._pan_tick()
+
+        # The 200 ms stall is capped to 50 ms, preventing a visible camera
+        # teleport after the window or machine briefly hangs.
+        self.assertAlmostEqual(app.canvas.pan_x, start_x - 20)
+        schedule.assert_called_once_with(app.PAN_FRAME_MS, app._pan_tick)
+        self.assertEqual(app._pan_after_id, "next-frame")
 
     def test_selection_copy_paste_move_delete_and_undo_with_overlap(self) -> None:
         app = self.make_app()

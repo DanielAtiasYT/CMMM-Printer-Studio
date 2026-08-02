@@ -20,7 +20,7 @@ the source is here too so you can check it yourself
 
 ## status
 
-current version `1.4.5 Beta`
+current version `1.4.6 Beta`
 
 still working on speed for huge printers and fixing stuff
 
@@ -43,6 +43,10 @@ save projects as `.cmmmps`
 generate cmmm level code
 
 switch between smaller laggier and less laggy larger printer designs
+
+open a full printer preview and watch the machine print tick by tick
+
+smooth continuous WASD movement with live Ctrl speed changes
 
 full optimizations are on by default
 

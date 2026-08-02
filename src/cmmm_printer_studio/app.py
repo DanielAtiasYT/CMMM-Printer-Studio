@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from dataclasses import replace
 from pathlib import Path
@@ -26,6 +28,8 @@ from .printer import (
     create_plan,
     generate_level,
 )
+from .printer_preview import PreviewCancelled, PrinterPreviewSimulator
+from .preview_view import PrinterPreviewView
 from .project_io import (
     LEGACY_PROJECT_EXTENSION,
     PROJECT_EXTENSION,
@@ -65,6 +69,15 @@ class PrinterStudioApp:
     CYAN = "#54D8FF"
     YELLOW = "#FFD84A"
     DANGER = "#FF6B72"
+    PAN_FRAME_MS = 16
+    PAN_SPEED_SCALE = 10.0
+    PAN_MAX_FRAME_SECONDS = 0.05
+    PAN_DIRECTIONS = {
+        "w": (0, -1),
+        "a": (-1, 0),
+        "s": (0, 1),
+        "d": (1, 0),
+    }
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -90,6 +103,18 @@ class PrinterStudioApp:
         self.settings: AppSettings = load_settings()
         self._nerd_dialog: NerdInfoDialog | None = None
         self._last_placement_mode: str | None = None
+        self.active_view = "editor"
+        self.preview_view = None
+        self._preview_session_id = 0
+        self._preview_queue: queue.Queue[tuple[str, object]] | None = None
+        self._preview_cancel: threading.Event | None = None
+        self._preview_thread: threading.Thread | None = None
+        self._preview_after_id: str | None = None
+        self._preview_restore_focus: tk.Misc | None = None
+        self._pan_keys: set[str] = set()
+        self._pan_ctrl_down = False
+        self._pan_after_id: str | None = None
+        self._pan_last_time: float | None = None
 
         self.reset_var = tk.StringVar(value="2")
         self.tool_var = tk.StringVar(value="draw")
@@ -199,6 +224,7 @@ class PrinterStudioApp:
         help_menu.add_command(label="Controls", command=self.show_controls)
         help_menu.add_command(label="About", command=lambda: AboutDialog(self.root))
         menu.add_cascade(label="Help", menu=help_menu)
+        self.main_menu = menu
         self.root.configure(menu=menu)
 
     def _button(
@@ -242,7 +268,10 @@ class PrinterStudioApp:
         return button
 
     def _build_layout(self) -> None:
-        header = tk.Frame(self.root, background="#121820", height=68)
+        self.editor_view = tk.Frame(self.root, background=self.BG)
+        self.editor_view.pack(fill="both", expand=True)
+
+        header = tk.Frame(self.editor_view, background="#121820", height=68)
         header.pack(fill="x")
         header.pack_propagate(False)
 
@@ -290,7 +319,7 @@ class PrinterStudioApp:
         self._update_tool_buttons()
 
         body = tk.PanedWindow(
-            self.root,
+            self.editor_view,
             orient="horizontal",
             background=self.BG,
             sashwidth=5,
@@ -361,7 +390,7 @@ class PrinterStudioApp:
         body.add(side, stretch="never", minsize=350, width=390)
         self._build_side_panel(side)
 
-        status = tk.Frame(self.root, background="#121820", height=34)
+        status = tk.Frame(self.editor_view, background="#121820", height=34)
         status.pack(fill="x", side="bottom")
         status.pack_propagate(False)
         tk.Label(
@@ -402,7 +431,7 @@ class PrinterStudioApp:
             background=self.PANEL,
             foreground=self.CYAN,
             font=("Segoe UI Semibold", 10),
-        ).pack(fill="x", pady=(15, 7))
+        ).pack(fill="x", pady=(8, 5))
 
     def _build_side_panel(self, side: tk.Frame) -> None:
         actions = tk.Frame(side, background=self.PANEL, padx=16, pady=10)
@@ -453,11 +482,10 @@ class PrinterStudioApp:
             self.cancel_generation,
             pady=6,
         )
-        self.cancel_button.pack(fill="x", pady=(0, 6))
-        output_buttons = tk.Frame(actions, background=self.PANEL)
-        output_buttons.pack(fill="x")
+        self.output_buttons = tk.Frame(actions, background=self.PANEL)
+        self.output_buttons.pack(fill="x")
         self.copy_button = self._button(
-            output_buttons,
+            self.output_buttons,
             "COPY CMMM CODE",
             self.copy_code,
             accent=self.CYAN,
@@ -465,7 +493,7 @@ class PrinterStudioApp:
         )
         self.copy_button.pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.save_code_button = self._button(
-            output_buttons,
+            self.output_buttons,
             "Save Code .txt",
             self.save_code,
             pady=10,
@@ -567,6 +595,15 @@ class PrinterStudioApp:
         self.printer_design_button.pack(fill="x")
         self._sync_printer_design_button()
 
+        self.preview_button = self._button(
+            content,
+            "PREVIEW PRINTER",
+            self.show_printer_preview,
+            accent=self.CYAN,
+            pady=9,
+        )
+        self.preview_button.pack(fill="x", pady=(10, 0))
+
     def _bind_shortcuts(self) -> None:
         self.root.bind_all(
             "<Control-n>", lambda event: self._command_shortcut(event, self.new)
@@ -630,20 +667,40 @@ class PrinterStudioApp:
         # The generic route below also recognizes the physical Q/E virtual-key
         # codes, so transforms do not depend on the layout's produced symbol.
         self.root.bind_all("<KeyPress>", self._global_keypress, add="+")
-        for key, dx, dy in (
-            ("w", 0, -1),
-            ("a", -1, 0),
-            ("s", 0, 1),
-            ("d", 1, 0),
-        ):
+        for key in self.PAN_DIRECTIONS:
             self.root.bind_all(
                 f"<KeyPress-{key}>",
-                lambda event, x=dx, y=dy: self._pan_shortcut(event, x, y),
+                lambda event, name=key: self._pan_key_press(event, name),
             )
             self.root.bind_all(
                 f"<KeyPress-{key.upper()}>",
-                lambda event, x=dx, y=dy: self._pan_shortcut(event, x, y),
+                lambda event, name=key: self._pan_key_press(event, name),
             )
+            self.root.bind_all(
+                f"<KeyRelease-{key}>",
+                lambda event, name=key: self._pan_key_release(event, name),
+            )
+            self.root.bind_all(
+                f"<KeyRelease-{key.upper()}>",
+                lambda event, name=key: self._pan_key_release(event, name),
+            )
+        for key in ("Control_L", "Control_R"):
+            self.root.bind_all(
+                f"<KeyPress-{key}>",
+                self._pan_control_press,
+                add="+",
+            )
+            self.root.bind_all(
+                f"<KeyRelease-{key}>",
+                self._pan_control_release,
+                add="+",
+            )
+        self.root.bind_all("<FocusOut>", self._pan_focus_out, add="+")
+        self.root.bind_all(
+            "<KeyPress-Escape>",
+            self._preview_escape_shortcut,
+            add="+",
+        )
 
     @staticmethod
     def _typing_widget(widget: tk.Misc | None) -> bool:
@@ -672,6 +729,8 @@ class PrinterStudioApp:
         return None
 
     def _text_shortcut(self, _event: tk.Event) -> str | None:
+        if self.active_view != "editor":
+            return None
         grab = self.root.grab_current()
         if grab is not None and grab is not self.root:
             return None
@@ -765,6 +824,8 @@ class PrinterStudioApp:
         return self._selection_transform_shortcut(event, direction)
 
     def _shortcuts_blocked(self) -> bool:
+        if self.active_view != "editor":
+            return True
         grab = self.root.grab_current()
         modal_active = grab is not None and grab is not self.root
         return modal_active or self._typing_widget(self.root.focus_get())
@@ -775,17 +836,120 @@ class PrinterStudioApp:
         dx: int,
         dy: int,
     ) -> str | None:
+        """Compatibility route for callers that provide a direction vector."""
+        try:
+            key = next(
+                name
+                for name, direction in self.PAN_DIRECTIONS.items()
+                if direction == (dx, dy)
+            )
+        except StopIteration as error:
+            raise ValueError(f"Unknown pan direction: {(dx, dy)}") from error
+        return self._pan_key_press(event, key)
+
+    def _pan_key_press(
+        self,
+        event: tk.Event,
+        key: str,
+    ) -> str | None:
         if self._shortcuts_blocked():
             return None
-        fast = bool(event.state & 0x0004)
-        distance = self.settings.pan_pixels
-        if fast:
-            distance *= self.settings.fast_pan_multiplier
-        self.canvas.pan_view(dx, dy, pixels=distance)
+        key = key.casefold()
+        if key not in self.PAN_DIRECTIONS:
+            raise ValueError(f"Unknown pan key: {key}")
+        self._pan_keys.add(key)
+        if int(getattr(event, "state", 0)) & 0x0004:
+            self._pan_ctrl_down = True
+        self._ensure_pan_loop()
         return "break"
 
+    def _pan_key_release(
+        self,
+        _event: tk.Event,
+        key: str,
+    ) -> str | None:
+        key = key.casefold()
+        was_held = key in self._pan_keys
+        self._pan_keys.discard(key)
+        if not self._pan_keys:
+            self._stop_pan_loop()
+        return "break" if was_held else None
+
+    def _pan_control_press(self, _event: tk.Event) -> None:
+        if self._shortcuts_blocked():
+            return
+        self._pan_ctrl_down = True
+
+    def _pan_control_release(self, _event: tk.Event) -> None:
+        self._pan_ctrl_down = False
+
+    def _pan_focus_out(self, _event: tk.Event) -> None:
+        self._stop_pan_loop(clear_keys=True)
+
+    def _ensure_pan_loop(self) -> None:
+        if self._pan_after_id is not None or not self._pan_keys:
+            return
+        self._pan_last_time = time.perf_counter()
+        self._pan_after_id = self.root.after(
+            self.PAN_FRAME_MS,
+            self._pan_tick,
+        )
+
+    def _stop_pan_loop(self, *, clear_keys: bool = False) -> None:
+        if self._pan_after_id is not None:
+            try:
+                self.root.after_cancel(self._pan_after_id)
+            except tk.TclError:
+                pass
+        self._pan_after_id = None
+        self._pan_last_time = None
+        if clear_keys:
+            self._pan_keys.clear()
+            self._pan_ctrl_down = False
+
+    def _pan_tick(self) -> None:
+        self._pan_after_id = None
+        if not self._pan_keys or self._shortcuts_blocked():
+            self._stop_pan_loop(clear_keys=True)
+            return
+
+        now = time.perf_counter()
+        previous = self._pan_last_time
+        self._pan_last_time = now
+        if previous is not None:
+            elapsed = min(
+                max(0.0, now - previous),
+                self.PAN_MAX_FRAME_SECONDS,
+            )
+            self._advance_pan(elapsed)
+
+        if self._pan_keys:
+            self._pan_after_id = self.root.after(
+                self.PAN_FRAME_MS,
+                self._pan_tick,
+            )
+
+    def _advance_pan(self, elapsed_seconds: float) -> None:
+        """Advance held-key movement by a deterministic amount of time."""
+        if elapsed_seconds <= 0 or not self._pan_keys:
+            return
+        dx = int("d" in self._pan_keys) - int("a" in self._pan_keys)
+        dy = int("s" in self._pan_keys) - int("w" in self._pan_keys)
+        if dx == 0 and dy == 0:
+            return
+        magnitude = math.hypot(dx, dy)
+        speed = self.settings.pan_pixels * self.PAN_SPEED_SCALE
+        if self._pan_ctrl_down:
+            speed *= self.settings.fast_pan_multiplier
+        distance = speed * elapsed_seconds
+        self.canvas.pan_view(
+            dx / magnitude,
+            dy / magnitude,
+            pixels=distance,
+        )
+
     def _save_or_fast_pan(self, event: tk.Event) -> str | None:
-        return self._pan_shortcut(event, 0, 1)
+        return self._pan_key_press(event, "s")
 
     def _sync_printer_design_button(self) -> None:
         design = self.settings.printer_design
@@ -974,12 +1138,232 @@ class PrinterStudioApp:
             state=normal if self.current_plan is not None and not generating else disabled
         )
         self.cancel_button.configure(state=normal if generating else disabled)
+        self.preview_button.configure(
+            state=(
+                normal
+                if self.current_plan is not None
+                and not generating
+                and self.active_view == "editor"
+                else disabled
+            )
+        )
+        self._sync_generation_action_slot(generating)
         self.printer_design_button.configure(
             state=disabled if generating else normal
         )
         ready = self.generated is not None and not generating
         self.copy_button.configure(state=normal if ready else disabled)
         self.save_code_button.configure(state=normal if ready else disabled)
+
+    def _sync_generation_action_slot(self, generating: bool) -> None:
+        """Share the minimum-height sidebar between Preview and Cancel."""
+
+        if generating:
+            self.preview_button.pack_forget()
+            if not self.cancel_button.winfo_manager():
+                self.cancel_button.pack(
+                    fill="x",
+                    pady=(0, 6),
+                    before=self.output_buttons,
+                )
+            return
+        self.cancel_button.pack_forget()
+        if not self.preview_button.winfo_manager():
+            self.preview_button.pack(fill="x", pady=(10, 0))
+
+    def show_printer_preview(self) -> None:
+        """Replace the editor with a non-destructive, exact machine preview."""
+
+        if self.active_view != "editor":
+            return
+        generating = (
+            self._generation_thread is not None
+            and self._generation_thread.is_alive()
+        )
+        if generating:
+            self.state_var.set(
+                "Finish or cancel code generation before opening Preview."
+            )
+            return
+
+        # A drawing edit can leave the cheap plan refresh queued for 120 ms.
+        # Finish that refresh now so Preview always receives the visible plan,
+        # without cancelling an armed Move/Paste or changing editor state.
+        if self._plan_after_id is not None:
+            try:
+                self.root.after_cancel(self._plan_after_id)
+            except tk.TclError:
+                pass
+            self._plan_after_id = None
+            self._refresh_plan()
+        plan = self.current_plan
+        if plan is None:
+            self.state_var.set("Draw something before previewing a printer.")
+            return
+
+        generated = self.generated
+        if (
+            generated is not None
+            and generated.plan_fingerprint != plan.fingerprint
+        ):
+            generated = None
+
+        self._stop_pan_loop(clear_keys=True)
+        try:
+            self._preview_restore_focus = self.root.focus_get()
+        except tk.TclError:
+            self._preview_restore_focus = None
+
+        if self.preview_view is None:
+            self.preview_view = PrinterPreviewView(
+                self.root,
+                on_back=self.hide_printer_preview,
+            )
+
+        self._preview_session_id += 1
+        session_id = self._preview_session_id
+        cancel_event = threading.Event()
+        work_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._preview_cancel = cancel_event
+        self._preview_queue = work_queue
+
+        self.active_view = "preview"
+        self.editor_view.pack_forget()
+        self.root.configure(menu="")
+        self.preview_view.pack(fill="both", expand=True)
+        self.preview_view.activate()
+        self.preview_view.set_loading(
+            0.0,
+            "Building an exact preview of the printer...",
+        )
+        self.root.title(f"Printer Preview - {APP_NAME}")
+        self._update_action_states()
+
+        def progress(fraction: float, message: str) -> None:
+            work_queue.put(("progress", (float(fraction), str(message))))
+
+        def worker() -> None:
+            try:
+                simulator = PrinterPreviewSimulator.from_plan(
+                    plan,
+                    generated_level=generated,
+                    cancel_event=cancel_event,
+                    progress=progress,
+                )
+                work_queue.put(("result", simulator))
+            except PreviewCancelled:
+                work_queue.put(("cancelled", None))
+            except BaseException as error:
+                work_queue.put(("error", error))
+
+        self._preview_thread = threading.Thread(
+            target=worker,
+            name="CMMM printer preview builder",
+            daemon=True,
+        )
+        self._preview_thread.start()
+        self._preview_after_id = self.root.after(
+            40,
+            lambda: self._poll_printer_preview(session_id, work_queue),
+        )
+
+    def _poll_printer_preview(
+        self,
+        session_id: int,
+        work_queue: queue.Queue[tuple[str, object]],
+    ) -> None:
+        self._preview_after_id = None
+        if (
+            session_id != self._preview_session_id
+            or self.active_view != "preview"
+            or self.preview_view is None
+            or work_queue is not self._preview_queue
+        ):
+            return
+
+        terminal = False
+        while True:
+            try:
+                kind, payload = work_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "progress":
+                fraction, message = payload
+                self.preview_view.set_loading(float(fraction), str(message))
+            elif kind == "result":
+                simulator = payload
+                assert isinstance(simulator, PrinterPreviewSimulator)
+                self.preview_view.load_simulator(simulator)
+                terminal = True
+            elif kind == "cancelled":
+                self.preview_view.set_cancelled(
+                    "Printer preview construction was cancelled."
+                )
+                terminal = True
+            elif kind == "error":
+                self.preview_view.set_error(str(payload))
+                terminal = True
+
+        if terminal:
+            self._preview_thread = None
+            self._preview_cancel = None
+            self._preview_queue = None
+            return
+        self._preview_after_id = self.root.after(
+            40,
+            lambda: self._poll_printer_preview(session_id, work_queue),
+        )
+
+    def hide_printer_preview(self) -> None:
+        """Return to the still-live editor without changing its state."""
+
+        if self.active_view != "preview":
+            return
+        self._preview_session_id += 1
+        if self._preview_cancel is not None:
+            self._preview_cancel.set()
+        self._preview_cancel = None
+        self._preview_queue = None
+        self._preview_thread = None
+        if self._preview_after_id is not None:
+            try:
+                self.root.after_cancel(self._preview_after_id)
+            except tk.TclError:
+                pass
+            self._preview_after_id = None
+
+        assert self.preview_view is not None
+        self.preview_view.deactivate()
+        self.preview_view.pack_forget()
+        self.active_view = "editor"
+        self.root.configure(menu=self.main_menu)
+        self.editor_view.pack(fill="both", expand=True)
+        self._update_title()
+        self._update_action_states()
+
+        restore_focus = self._preview_restore_focus
+        self._preview_restore_focus = None
+
+        def restore_editor_focus() -> None:
+            target = restore_focus or self.canvas
+            try:
+                if target.winfo_exists():
+                    target.focus_set()
+                    return
+            except tk.TclError:
+                pass
+            try:
+                self.canvas.focus_set()
+            except tk.TclError:
+                pass
+
+        self.root.after_idle(restore_editor_focus)
+
+    def _preview_escape_shortcut(self, _event: tk.Event) -> str | None:
+        if self.active_view != "preview":
+            return None
+        self.hide_printer_preview()
+        return "break"
 
     def _update_tool_buttons(self) -> None:
         selected = self.tool_var.get()
@@ -1578,8 +1962,8 @@ class PrinterStudioApp:
                 "its left / right edge\n"
                 "Held Move, Paste, and text previews transform live without "
                 "changing the stored clipboard\n"
-                "WASD: move the view\n"
-                "Ctrl+WASD: move the view faster\n"
+                "Hold WASD: smoothly move the view\n"
+                "Hold or release Ctrl while moving: change speed instantly\n"
                 "Middle-drag or hold Space: move the view\n"
                 "Mouse wheel: zoom beneath the pointer\n"
                 "Arrow keys: move the keyboard cursor\n"
@@ -1592,6 +1976,8 @@ class PrinterStudioApp:
                 "legacy mode stays available\n"
                 "Ctrl+Z in Text-opened Settings: return to the text draft\n"
                 "F: Fit drawing\n"
+                "Preview Printer: watch the exact printer run tick by tick\n"
+                "GO BACK or Esc: return from Printer Preview\n"
                 "Ctrl+Enter: Generate printer code\n"
                 f"Save Project: save editable {PROJECT_EXTENSION} project\n"
                 "Ctrl+S is fast movement down as part of Ctrl+WASD."
@@ -1600,11 +1986,22 @@ class PrinterStudioApp:
         )
 
     def close(self) -> None:
-        self.canvas.cancel_transient()
+        self._stop_pan_loop(clear_keys=True)
         if self._generation_cancel is not None:
             self._generation_cancel.set()
         if not self._confirm_discard():
             return
+        if self._preview_cancel is not None:
+            self._preview_cancel.set()
+        if self._preview_after_id is not None:
+            try:
+                self.root.after_cancel(self._preview_after_id)
+            except tk.TclError:
+                pass
+            self._preview_after_id = None
+        if self.preview_view is not None:
+            self.preview_view.shutdown()
+        self.canvas.cancel_transient()
         self.root.destroy()
 
 

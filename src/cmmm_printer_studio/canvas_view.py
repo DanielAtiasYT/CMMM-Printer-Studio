@@ -414,10 +414,10 @@ class InfiniteCanvas(tk.Canvas):
 
     def pan_view(
         self,
-        camera_dx: int,
-        camera_dy: int,
+        camera_dx: float,
+        camera_dy: float,
         *,
-        pixels: int,
+        pixels: float,
     ) -> None:
         self.pan_x -= camera_dx * pixels
         self.pan_y -= camera_dy * pixels
