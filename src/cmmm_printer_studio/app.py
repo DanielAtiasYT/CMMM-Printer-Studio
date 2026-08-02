@@ -5,6 +5,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -19,6 +20,8 @@ from .model import PixelCommand, SparseBitmap, UndoHistory
 from .printer import (
     GeneratedLevel,
     GenerationCancelled,
+    PRINTER_DESIGN_LESS_LAGGY_LARGER,
+    PRINTER_DESIGN_SMALLER_LAGGIER,
     PrinterPlan,
     create_plan,
     generate_level,
@@ -31,6 +34,7 @@ from .project_io import (
     save_project,
 )
 from .settings import (
+    PRINTER_DESIGN_OPTIONS,
     SELECTION_CLEAR,
     AppSettings,
     load_settings,
@@ -49,6 +53,7 @@ SAVE_PROJECT_FILE_TYPES = [
     ("CMMM Printer Studio project", f"*{PROJECT_EXTENSION}"),
     ("All files", "*.*"),
 ]
+PRINTER_DESIGN_LABELS = dict(PRINTER_DESIGN_OPTIONS)
 
 
 class PrinterStudioApp:
@@ -524,36 +529,43 @@ class PrinterStudioApp:
             font=("Segoe UI", 9),
         ).pack(fill="x", pady=(7, 10))
 
-        size_card = tk.Frame(content, background=self.PANEL_ALT, padx=12, pady=11)
+        size_card = tk.Frame(content, background=self.PANEL_ALT, padx=12, pady=4)
         size_card.pack(fill="x")
+        size_info = tk.Frame(size_card, background=self.PANEL_ALT)
+        size_info.pack(side="left", fill="x", expand=True)
         tk.Label(
-            size_card,
+            size_info,
             text="PRINTER SIZE",
             background=self.PANEL_ALT,
             foreground=self.MUTED,
             font=("Segoe UI Semibold", 9),
         ).pack(anchor="w")
         tk.Label(
-            size_card,
+            size_info,
             textvariable=self.stat_printer_size,
             background=self.PANEL_ALT,
             foreground=self.TEXT,
             font=("Segoe UI Semibold", 16),
         ).pack(anchor="w", pady=(2, 0))
 
+        design_control = tk.Frame(size_card, background=self.PANEL_ALT)
+        design_control.pack(side="right", padx=(8, 0))
         tk.Label(
-            content,
-            text=(
-                "1 Pen  •  2 Selector  •  Ctrl+T Text  •  WASD Move\n"
-                "Selector: Q/E rotate  •  Shift+Q/E flip left/right\n"
-                "Draw → set reset → Generate → Copy into CMMM"
-            ),
-            justify="left",
-            wraplength=340,
-            background=self.PANEL,
+            design_control,
+            text="PRINTER DESIGN",
+            background=self.PANEL_ALT,
             foreground=self.MUTED,
-            font=("Segoe UI", 9),
-        ).pack(fill="x", pady=(12, 0))
+            font=("Segoe UI Semibold", 8),
+        ).pack(anchor="w", pady=(0, 3))
+        self.printer_design_button = self._button(
+            design_control,
+            "Smaller, Laggier",
+            self.toggle_printer_design,
+            padx=7,
+            pady=5,
+        )
+        self.printer_design_button.pack(fill="x")
+        self._sync_printer_design_button()
 
     def _bind_shortcuts(self) -> None:
         self.root.bind_all(
@@ -775,6 +787,46 @@ class PrinterStudioApp:
     def _save_or_fast_pan(self, event: tk.Event) -> str | None:
         return self._pan_shortcut(event, 0, 1)
 
+    def _sync_printer_design_button(self) -> None:
+        design = self.settings.printer_design
+        alternate = design == PRINTER_DESIGN_LESS_LAGGY_LARGER
+        self.printer_design_button.configure(
+            text=PRINTER_DESIGN_LABELS[design],
+            background=self.CYAN if alternate else "#2B3541",
+            foreground="#10212A" if alternate else "#FFFFFF",
+            activebackground="#72E3FF" if alternate else "#394656",
+            activeforeground="#10212A" if alternate else "#FFFFFF",
+        )
+
+    def toggle_printer_design(self) -> None:
+        if self._generation_thread is not None:
+            return
+        current = self.settings.printer_design
+        chosen = (
+            PRINTER_DESIGN_LESS_LAGGY_LARGER
+            if current == PRINTER_DESIGN_SMALLER_LAGGIER
+            else PRINTER_DESIGN_SMALLER_LAGGIER
+        )
+        try:
+            self.settings = save_settings(
+                replace(self.settings, printer_design=chosen)
+            )
+        except OSError as error:
+            messagebox.showerror(
+                "Could not save printer design",
+                str(error),
+                parent=self.root,
+            )
+            return
+        self._sync_printer_design_button()
+        if self._plan_after_id is not None:
+            self.root.after_cancel(self._plan_after_id)
+            self._plan_after_id = None
+        self._refresh_plan()
+        self.state_var.set(
+            f"Printer design: {PRINTER_DESIGN_LABELS[chosen]}"
+        )
+
     def _parsed_reset(self) -> int:
         text = self.reset_var.get().strip().replace(",", "")
         if not text:
@@ -824,6 +876,7 @@ class PrinterStudioApp:
             plan = create_plan(
                 snapshot,
                 reset,
+                printer_design=self.settings.printer_design,
                 optimization_mode=self.settings.printer_optimization,
                 merge_empty_structure_gaps=(
                     self.settings.merge_empty_structure_gaps
@@ -921,6 +974,9 @@ class PrinterStudioApp:
             state=normal if self.current_plan is not None and not generating else disabled
         )
         self.cancel_button.configure(state=normal if generating else disabled)
+        self.printer_design_button.configure(
+            state=disabled if generating else normal
+        )
         ready = self.generated is not None and not generating
         self.copy_button.configure(state=normal if ready else disabled)
         self.save_code_button.configure(state=normal if ready else disabled)
@@ -1060,6 +1116,7 @@ class PrinterStudioApp:
         if chosen is None:
             return self.settings
         previous_plan_settings = (
+            self.settings.printer_design,
             self.settings.printer_optimization,
             self.settings.merge_empty_structure_gaps,
         )
@@ -1072,12 +1129,14 @@ class PrinterStudioApp:
                 parent=master,
             )
             return self.settings
+        self._sync_printer_design_button()
         if self.canvas.tool == "draw":
             if self.settings.selection_when_pen == SELECTION_CLEAR:
                 self.canvas.clear_selection(clear_clipboard=False)
             else:
                 self.canvas.set_selection_visible(False)
         current_plan_settings = (
+            self.settings.printer_design,
             self.settings.printer_optimization,
             self.settings.merge_empty_structure_gaps,
         )
@@ -1527,6 +1586,8 @@ class PrinterStudioApp:
                 "Delete: delete the selection in Selector\n\n"
                 "Ctrl+T: type text and prepare it for Selector paste\n"
                 "Text Settings: font plus letter, space, and line gaps\n"
+                "Printer Design: switch between Smaller, Laggier and "
+                "Less laggy, Larger in the side panel\n"
                 "Printer Settings: full optimization is the default and "
                 "legacy mode stays available\n"
                 "Ctrl+Z in Text-opened Settings: return to the text draft\n"

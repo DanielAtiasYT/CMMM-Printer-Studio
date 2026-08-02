@@ -9,10 +9,15 @@ from test_support import ExactCmmmSimulation, SOURCE_ROOT  # noqa: F401
 
 from cmmm_printer_studio.model import Bounds, DrawingSnapshot
 from cmmm_printer_studio.printer import (
+    DEFAULT_PRINTER_DESIGN,
+    GeneratedLevel,
     GenerationCancelled,
+    PRINTER_DESIGN_LESS_LAGGY_LARGER,
+    PRINTER_DESIGN_SMALLER_LAGGIER,
     PRINTER_OPTIMIZATION_COMPACT,
     PRINTER_OPTIMIZATION_FULL,
     PRINTER_OPTIMIZATION_LEGACY,
+    PrinterPlan,
     create_plan,
     decode_base74,
     decode_v3,
@@ -35,6 +40,18 @@ CREATURE_GOLDEN_SHA256 = (
 )
 CREATURE_LEGACY_SHA256 = (
     "691580254BF20A80C71916A6AFF637B98FBF35DA31A016703512DEC14081ABE2"
+)
+LESS_LAGGY_REFERENCE_CODE = (
+    "V3;1q;1q;{(0(X7)k(1a(1c)yG)0b(1q)?(1a)iS)tbi(1c)U(1a)u2{6)0by"
+    "(1q)U(1a)u2)Fn)0J(1a).g(1q)y(2l)&(1p)x)0-(1p(1X)(ag)c(93)T(1p)"
+    "wk(6T)f(1E)QQ)ww){cS(1E)=(cb)x(1E)u(e$(1b)(1E)e(hF(2k)(kj(1F)"
+    "(0(SJ);;;0"
+)
+LESS_LAGGY_REFERENCE_GENERATED_SHA256 = (
+    "F53D61393C67C314314B52CACA8ABD3A5A38A3A32A8D1311C350C27CEC7082DB"
+)
+SMALLER_LAGGIER_SPARSE_SHA256 = (
+    "2DC308AE41BAE5523F77FB559DC78E16B168476AA6C6556275F1F48352160C82"
 )
 
 
@@ -200,6 +217,14 @@ class PrinterPlanningTests(unittest.TestCase):
                 merge_empty_structure_gaps="yes",  # type: ignore[arg-type]
             )
 
+    def test_unknown_printer_design_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unsupported printer design"):
+            create_plan(
+                snapshot_from_rows(["1"]),
+                0,
+                printer_design="medium_sized_maybe_laggy",
+            )
+
     def test_translation_and_insertion_order_do_not_change_output(self) -> None:
         rows = ["10001", "00100", "01110"]
         origin = snapshot_from_rows(rows)
@@ -264,6 +289,297 @@ class V3CodecTests(unittest.TestCase):
 
 
 class PrinterGenerationTests(unittest.TestCase):
+    def _assert_plan_repeats_rows(
+        self,
+        plan: PrinterPlan,
+        rows: list[str],
+        reset_blocks: int,
+        *,
+        periods: int = 3,
+    ) -> GeneratedLevel:
+        generated = generate_level(plan)
+        width, height, values = decode_v3(generated.code)
+        self.assertEqual(
+            (width, height),
+            (plan.world_width, plan.world_height),
+        )
+        self.assertEqual(
+            sum(value < 72 for value in values),
+            plan.total_machine_cells,
+        )
+        self.assertEqual(generated.occupied_cells, plan.total_machine_cells)
+
+        expected = [row + "0" * reset_blocks for row in rows][::-1]
+        simulation = ExactCmmmSimulation(values, width, height)
+        original_topology = simulation.fixed_topology()
+        checkpoints = {
+            plan.first_complete_tick + multiple * plan.logical_period
+            for multiple in range(periods)
+        }
+        for tick in range(1, max(checkpoints) + 1):
+            simulation.step()
+            self.assertEqual(
+                simulation.fixed_topology(),
+                original_topology,
+                f"fixed topology changed at tick {tick}",
+            )
+            if tick in checkpoints:
+                actual = [
+                    simulation.mover_row(
+                        plan.output_first_y + row,
+                        plan.output_start_x,
+                        plan.output_start_x + plan.logical_period,
+                    )
+                    for row in range(plan.drawing_height)
+                ]
+                self.assertEqual(
+                    actual,
+                    expected,
+                    f"incorrect raster at tick {tick}",
+                )
+        return generated
+
+    def test_smaller_laggier_default_is_byte_exact_when_explicit(self) -> None:
+        rows = ["10001", "00000", "00100", "00000", "01110"]
+        snapshot = snapshot_from_rows(rows)
+        implicit = create_plan(snapshot, 3)
+        explicit = create_plan(
+            snapshot,
+            3,
+            printer_design=PRINTER_DESIGN_SMALLER_LAGGIER,
+        )
+
+        self.assertEqual(
+            DEFAULT_PRINTER_DESIGN,
+            PRINTER_DESIGN_SMALLER_LAGGIER,
+        )
+        self.assertEqual(implicit, explicit)
+        self.assertEqual(
+            implicit.printer_design,
+            PRINTER_DESIGN_SMALLER_LAGGIER,
+        )
+        implicit_level = generate_level(implicit)
+        explicit_level = generate_level(explicit)
+        self.assertEqual(implicit_level.code, explicit_level.code)
+        self.assertEqual(
+            implicit_level.sha256,
+            SMALLER_LAGGIER_SPARSE_SHA256,
+        )
+        self.assertEqual(implicit_level.code_characters, 191)
+        self.assertEqual(
+            (implicit.world_width, implicit.world_height),
+            (63, 84),
+        )
+        self.assertEqual(implicit.total_machine_cells, 45)
+
+    def test_less_laggy_12_by_6_exactly_reproduces_reference_cells(
+        self,
+    ) -> None:
+        rows = ["1" * 12] * 6
+        plan = create_plan(
+            snapshot_from_rows(rows),
+            0,
+            printer_design=PRINTER_DESIGN_LESS_LAGGY_LARGER,
+        )
+        generated = generate_level(plan)
+        actual = decode_v3(generated.code)
+        reference = decode_v3(LESS_LAGGY_REFERENCE_CODE)
+
+        self.assertEqual(len(LESS_LAGGY_REFERENCE_CODE), 194)
+        self.assertEqual(actual, reference)
+        self.assertEqual(actual[:2], (100, 100))
+        self.assertEqual(
+            plan.printer_design,
+            PRINTER_DESIGN_LESS_LAGGY_LARGER,
+        )
+        self.assertEqual(plan.structure_slots, (2, 1, 0, 0, 1, 2))
+        self.assertEqual(plan.logical_period, 12)
+        self.assertEqual(plan.storage_period, 24)
+        self.assertEqual(plan.decoder_stages, 0)
+        self.assertEqual(plan.first_complete_tick, 42)
+        self.assertEqual(plan.loaded_storage_blocks, 144)
+        self.assertEqual(plan.fixed_machine_cells, 60)
+        self.assertEqual(plan.total_machine_cells, 204)
+        self.assertEqual(generated.occupied_cells, 204)
+        self.assertEqual(generated.code_characters, 340)
+        self.assertEqual(
+            generated.sha256,
+            LESS_LAGGY_REFERENCE_GENERATED_SHA256,
+        )
+
+    def test_less_laggy_all_optimization_modes_print_sparse_rows(self) -> None:
+        rows = ["10001", "00000", "00100", "00000", "01110"]
+        snapshot = snapshot_from_rows(rows)
+        cases = (
+            (
+                PRINTER_OPTIMIZATION_FULL,
+                True,
+                (0, 2, 4),
+                (0, 0, 1),
+                3,
+                30,
+                42,
+            ),
+            (
+                PRINTER_OPTIMIZATION_FULL,
+                False,
+                (0, 2, 4),
+                (1, 0, 2),
+                5,
+                30,
+                42,
+            ),
+            (
+                PRINTER_OPTIMIZATION_COMPACT,
+                True,
+                (0, 1, 2, 3, 4),
+                (1, 0, 0, 1, 2),
+                5,
+                50,
+                62,
+            ),
+            (
+                PRINTER_OPTIMIZATION_LEGACY,
+                True,
+                (0, 1, 2, 3, 4),
+                (1, 0, 0, 1, 2),
+                5,
+                50,
+                62,
+            ),
+        )
+        fingerprints: set[str] = set()
+        for (
+            optimization,
+            merge_gaps,
+            structure_rows,
+            structure_slots,
+            route_rows,
+            fixed_cells,
+            total_cells,
+        ) in cases:
+            with self.subTest(
+                optimization=optimization,
+                merge_gaps=merge_gaps,
+            ):
+                plan = create_plan(
+                    snapshot,
+                    3,
+                    printer_design=PRINTER_DESIGN_LESS_LAGGY_LARGER,
+                    optimization_mode=optimization,
+                    merge_empty_structure_gaps=merge_gaps,
+                )
+                self.assertEqual(plan.structure_rows, structure_rows)
+                self.assertEqual(plan.structure_slots, structure_slots)
+                self.assertEqual(plan.route_row_count, route_rows)
+                self.assertEqual(plan.decoder_stages, 0)
+                self.assertEqual(plan.fixed_machine_cells, fixed_cells)
+                self.assertEqual(plan.loaded_storage_blocks, 12)
+                self.assertEqual(plan.total_machine_cells, total_cells)
+                fingerprints.add(plan.fingerprint)
+                self._assert_plan_repeats_rows(plan, rows, 3)
+
+        self.assertEqual(len(fingerprints), len(cases))
+
+        short_snapshot = snapshot_from_rows(["101", "000", "010"])
+        for optimization, expected_copies in (
+            (PRINTER_OPTIMIZATION_FULL, 1),
+            (PRINTER_OPTIMIZATION_COMPACT, 1),
+            (PRINTER_OPTIMIZATION_LEGACY, 2),
+        ):
+            with self.subTest(short_period_optimization=optimization):
+                plan = create_plan(
+                    short_snapshot,
+                    0,
+                    printer_design=PRINTER_DESIGN_LESS_LAGGY_LARGER,
+                    optimization_mode=optimization,
+                )
+                self.assertEqual(plan.storage_copies, expected_copies)
+                self.assertEqual(
+                    plan.storage_period,
+                    2 * plan.logical_period * expected_copies,
+                )
+                self._assert_plan_repeats_rows(
+                    plan,
+                    ["101", "000", "010"],
+                    0,
+                )
+
+    def test_less_laggy_gap_merge_compacts_wide_sparse_machine(self) -> None:
+        rows = [
+            "1" + "0" * 23,
+            *("0" * 24 for _ in range(3)),
+            "0" * 12 + "1" + "0" * 11,
+            *("0" * 24 for _ in range(3)),
+            "0" * 23 + "1",
+        ]
+        snapshot = snapshot_from_rows(rows)
+        merged = create_plan(
+            snapshot,
+            0,
+            printer_design=PRINTER_DESIGN_LESS_LAGGY_LARGER,
+        )
+        spaced = create_plan(
+            snapshot,
+            0,
+            printer_design=PRINTER_DESIGN_LESS_LAGGY_LARGER,
+            merge_empty_structure_gaps=False,
+        )
+
+        self.assertEqual(merged.structure_rows, (0, 4, 8))
+        self.assertEqual(merged.structure_slots, (0, 0, 1))
+        self.assertEqual(spaced.structure_slots, (3, 0, 4))
+        self.assertEqual(merged.route_row_count, 3)
+        self.assertEqual(spaced.route_row_count, 9)
+        self.assertEqual(merged.world_width, 102)
+        self.assertEqual(spaced.world_width, 183)
+        self.assertLess(merged.first_complete_tick, spaced.first_complete_tick)
+        self.assertLess(merged.world_width, spaced.world_width)
+        self.assertEqual(merged.total_machine_cells, spaced.total_machine_cells)
+        self._assert_plan_repeats_rows(merged, rows, 0)
+        self._assert_plan_repeats_rows(spaced, rows, 0)
+
+    def test_less_laggy_asymmetric_odd_even_periods_and_heights(self) -> None:
+        cases = (
+            (1, 1, 0),
+            (2, 1, 1),
+            (3, 2, 1),
+            (4, 3, 1),
+            (5, 4, 1),
+            (6, 5, 2),
+            (7, 6, 2),
+            (8, 8, 3),
+        )
+        randomizer = random.Random(0x1E55A66)
+        for case_number, (height, width, reset) in enumerate(cases):
+            rows = deterministic_rows(
+                height,
+                width,
+                randomizer,
+                case_number + 17,
+            )
+            with self.subTest(
+                height=height,
+                width=width,
+                reset=reset,
+            ):
+                plan = create_plan(
+                    snapshot_from_rows(rows),
+                    reset,
+                    printer_design=PRINTER_DESIGN_LESS_LAGGY_LARGER,
+                )
+                expected_copies = 2 if plan.logical_period == 1 else 1
+                self.assertEqual(plan.storage_copies, expected_copies)
+                self.assertEqual(plan.decoder_stages, 0)
+                for pile in plan.piles:
+                    self.assertEqual(
+                        pile.total_loaded,
+                        rows[pile.source_row].count("1")
+                        * 2
+                        * expected_copies,
+                    )
+                self._assert_plan_repeats_rows(plan, rows, reset)
+
     def test_creature_golden_level_is_byte_exact(self) -> None:
         snapshot = snapshot_from_rows(CREATURE_ROWS)
         plan = create_plan(snapshot, reset_blocks=13)
@@ -568,21 +884,38 @@ class PrinterGenerationTests(unittest.TestCase):
         )
 
     def test_cancel_and_progress_callback(self) -> None:
-        plan = create_plan(snapshot_from_rows(["101", "010"]), 2)
-        cancelled = threading.Event()
-        cancelled.set()
-        with self.assertRaises(GenerationCancelled):
-            generate_level(plan, cancel_event=cancelled)
+        for design, expected_message in (
+            (PRINTER_DESIGN_SMALLER_LAGGIER, "storage piles"),
+            (PRINTER_DESIGN_LESS_LAGGY_LARGER, "horizontal storage loops"),
+        ):
+            with self.subTest(design=design):
+                plan = create_plan(
+                    snapshot_from_rows(["101", "010"]),
+                    2,
+                    printer_design=design,
+                )
+                cancelled = threading.Event()
+                cancelled.set()
+                with self.assertRaises(GenerationCancelled):
+                    generate_level(plan, cancel_event=cancelled)
 
-        progress: list[tuple[float, str]] = []
-        generate_level(plan, progress=lambda value, text: progress.append((value, text)))
-        self.assertTrue(progress)
-        self.assertEqual(progress[-1], (1.0, "Printer code ready"))
-        self.assertTrue(all(0 <= value <= 1 for value, _ in progress))
-        self.assertEqual(
-            [value for value, _ in progress],
-            sorted(value for value, _ in progress),
-        )
+                progress: list[tuple[float, str]] = []
+                generate_level(
+                    plan,
+                    progress=lambda value, text: progress.append(
+                        (value, text)
+                    ),
+                )
+                self.assertTrue(progress)
+                self.assertIn(expected_message, progress[0][1])
+                self.assertEqual(progress[-1], (1.0, "Printer code ready"))
+                self.assertTrue(
+                    all(0 <= value <= 1 for value, _ in progress)
+                )
+                self.assertEqual(
+                    [value for value, _ in progress],
+                    sorted(value for value, _ in progress),
+                )
 
     def test_129_seeded_exact_simulator_cases(self) -> None:
         randomizer = random.Random(0xC0DE)

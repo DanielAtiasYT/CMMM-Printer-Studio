@@ -20,7 +20,7 @@ the source is here too so you can check it yourself
 
 ## status
 
-current version `1.4.4 Beta`
+current version `1.4.5 Beta`
 
 still working on speed for huge printers and fixing stuff
 
@@ -41,6 +41,8 @@ green line for reset space
 save projects as `.cmmmps`
 
 generate cmmm level code
+
+switch between smaller laggier and less laggy larger printer designs
 
 full optimizations are on by default
 

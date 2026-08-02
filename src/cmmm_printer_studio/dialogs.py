@@ -6,6 +6,7 @@ from tkinter import messagebox, ttk
 from . import __version__
 from .printer import GeneratedLevel, PrinterPlan
 from .settings import (
+    PRINTER_DESIGN_OPTIONS,
     PRINTER_OPTIMIZATION_OPTIONS,
     SELECTION_CLEAR,
     SELECTION_KEEP_HIDDEN,
@@ -131,6 +132,7 @@ class _LegacySettingsDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.destroy)
 
         current = settings.validated()
+        self.printer_design = current.printer_design
         self.output_format_var = tk.StringVar(value=current.output_format)
         self.selection_var = tk.StringVar(value=current.selection_when_pen)
         self.pan_pixels_var = tk.StringVar(value=str(current.pan_pixels))
@@ -284,6 +286,7 @@ class _LegacySettingsDialog(tk.Toplevel):
         try:
             settings = AppSettings(
                 output_format=self.output_format_var.get(),
+                printer_design=self.printer_design,
                 selection_when_pen=self.selection_var.get(),
                 pan_pixels=int(self.pan_pixels_var.get()),
                 fast_pan_multiplier=int(self.fast_multiplier_var.get()),
@@ -515,11 +518,13 @@ class NerdInfoDialog(tk.Toplevel):
     @staticmethod
     def _overview_text(plan: PrinterPlan) -> str:
         snapshot = plan.snapshot
+        design_names = dict(PRINTER_DESIGN_OPTIONS)
         optimization_names = dict(PRINTER_OPTIMIZATION_OPTIONS)
         lines = (
             ("Drawing size", f"{plan.drawing_width:,} × {plan.drawing_height:,}"),
             ("Drawn pixels", f"{snapshot.pixel_count:,}"),
             ("Reset blocks", f"{plan.reset_blocks:,}"),
+            ("Printer design", design_names[plan.printer_design]),
             (
                 "Optimization",
                 optimization_names[plan.optimization_mode],

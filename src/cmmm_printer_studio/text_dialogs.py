@@ -59,6 +59,7 @@ class SettingsDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.destroy)
 
         current = settings.validated()
+        self.printer_design = current.printer_design
         self.output_format_var = tk.StringVar(value=current.output_format)
         self.printer_optimization_var = tk.StringVar(
             value=PRINTER_OPTIMIZATION_LABELS[
@@ -236,8 +237,9 @@ class SettingsDialog(tk.Toplevel):
         )
         self._help(
             body,
-            "Full optimizations uses the new compact bottom and removes "
-            "whole empty structures. Legacy keeps the original printer.",
+            "Full optimizations compacts the selected printer design and "
+            "removes whole empty structures. Legacy keeps unoptimized "
+            "storage sizing.",
         )
         self.merge_empty_structure_gaps_check = tk.Checkbutton(
             body,
@@ -501,6 +503,7 @@ class SettingsDialog(tk.Toplevel):
         try:
             settings = AppSettings(
                 output_format=self.output_format_var.get(),
+                printer_design=self.printer_design,
                 printer_optimization=PRINTER_OPTIMIZATION_IDS[
                     self.printer_optimization_var.get()
                 ],

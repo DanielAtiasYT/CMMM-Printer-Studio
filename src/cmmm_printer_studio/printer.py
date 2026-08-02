@@ -22,6 +22,13 @@ SUPPORTED_PRINTER_OPTIMIZATIONS = (
 )
 DEFAULT_PRINTER_OPTIMIZATION = PRINTER_OPTIMIZATION_FULL
 DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS = True
+PRINTER_DESIGN_SMALLER_LAGGIER = "smaller_laggier"
+PRINTER_DESIGN_LESS_LAGGY_LARGER = "less_laggy_larger"
+SUPPORTED_PRINTER_DESIGNS = (
+    PRINTER_DESIGN_SMALLER_LAGGIER,
+    PRINTER_DESIGN_LESS_LAGGY_LARGER,
+)
+DEFAULT_PRINTER_DESIGN = PRINTER_DESIGN_SMALLER_LAGGIER
 
 
 class GenerationCancelled(RuntimeError):
@@ -44,9 +51,11 @@ class StoragePileStats:
 class PrinterPlan:
     snapshot: DrawingSnapshot
     reset_blocks: int
+    printer_design: str
     optimization_mode: str
     merge_empty_structure_gaps: bool
     structure_rows: tuple[int, ...]
+    structure_slots: tuple[int, ...]
     route_row_count: int
     logical_period: int
     storage_copies: int
@@ -109,6 +118,8 @@ class PrinterPlan:
     def saved_alignment_stages(self) -> int:
         if not self.compacts_structure_gaps:
             return 0
+        if self.printer_design == PRINTER_DESIGN_LESS_LAGGY_LARGER:
+            return 0
         uncompacted = sum(
             self.drawing_height - 1 - row
             for row in self.structure_rows
@@ -117,11 +128,24 @@ class PrinterPlan:
 
     @property
     def saved_world_columns(self) -> int:
+        if self.printer_design == PRINTER_DESIGN_LESS_LAGGY_LARGER:
+            if not self.compacts_structure_gaps:
+                return 0
+            rail_length = self.side_capacity
+            uncompacted_bands = (self.drawing_height + 1) // 2
+            uncompacted_width = max(
+                100,
+                uncompacted_bands * (rail_length + 3)
+                + 2 * rail_length,
+            )
+            return uncompacted_width - self.world_width
         return 7 * self.merged_structure_gap_count
 
     @property
     def saved_world_rows(self) -> int:
         if not self.compacts_structure_gaps:
+            return 0
+        if self.printer_design == PRINTER_DESIGN_LESS_LAGGY_LARGER:
             return 0
         uncompacted_height = self.side_capacity + 3 * self.drawing_height + 69
         return uncompacted_height - self.world_height
@@ -160,6 +184,7 @@ def create_plan(
     *,
     optimization_mode: str = DEFAULT_PRINTER_OPTIMIZATION,
     merge_empty_structure_gaps: bool = DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS,
+    printer_design: str = DEFAULT_PRINTER_DESIGN,
 ) -> PrinterPlan:
     if reset_blocks < 0:
         raise ValueError("Reset blocks cannot be negative.")
@@ -169,6 +194,31 @@ def create_plan(
         )
     if not isinstance(merge_empty_structure_gaps, bool):
         raise ValueError("Merge empty structure gaps must be on or off.")
+    if printer_design not in SUPPORTED_PRINTER_DESIGNS:
+        raise ValueError(f"Unsupported printer design: {printer_design}")
+
+    if printer_design == PRINTER_DESIGN_LESS_LAGGY_LARGER:
+        return _create_less_laggy_larger_plan(
+            snapshot,
+            reset_blocks,
+            optimization_mode=optimization_mode,
+            merge_empty_structure_gaps=merge_empty_structure_gaps,
+        )
+    return _create_smaller_laggier_plan(
+        snapshot,
+        reset_blocks,
+        optimization_mode=optimization_mode,
+        merge_empty_structure_gaps=merge_empty_structure_gaps,
+    )
+
+
+def _create_smaller_laggier_plan(
+    snapshot: DrawingSnapshot,
+    reset_blocks: int,
+    *,
+    optimization_mode: str,
+    merge_empty_structure_gaps: bool,
+) -> PrinterPlan:
 
     rows = snapshot.height
     logical_period = snapshot.width + reset_blocks
@@ -296,9 +346,11 @@ def create_plan(
     return PrinterPlan(
         snapshot=snapshot,
         reset_blocks=reset_blocks,
+        printer_design=PRINTER_DESIGN_SMALLER_LAGGIER,
         optimization_mode=optimization_mode,
         merge_empty_structure_gaps=merge_empty_structure_gaps,
         structure_rows=structure_rows,
+        structure_slots=layout_slots,
         route_row_count=route_row_count,
         logical_period=logical_period,
         storage_copies=copies,
@@ -320,6 +372,182 @@ def create_plan(
         loaded_storage_blocks=loaded_storage_blocks,
         total_machine_cells=total_machine_cells,
         first_complete_tick=logical_period + 7 * route_row_count - 6,
+        oversized=oversized,
+        piles=tuple(pile_stats),
+        fingerprint=fingerprint,
+    )
+
+
+def _create_less_laggy_larger_plan(
+    snapshot: DrawingSnapshot,
+    reset_blocks: int,
+    *,
+    optimization_mode: str,
+    merge_empty_structure_gaps: bool,
+) -> PrinterPlan:
+    rows = snapshot.height
+    logical_period = snapshot.width + reset_blocks
+
+    # The horizontal design has two simultaneously circulating tape legs. One
+    # logical copy per leg is enough, except for a one-cell pattern where a
+    # second cell is required to keep the loop stable. Legacy intentionally
+    # retains the older minimum/even storage sizing rule.
+    if optimization_mode == PRINTER_OPTIMIZATION_LEGACY:
+        copies = _storage_copies(logical_period)
+    else:
+        copies = 1 if logical_period >= 2 else 2
+    rail_length = logical_period * copies
+    storage_period = 2 * rail_length
+
+    row_map = snapshot.row_map()
+    if not row_map:
+        raise ValueError("A printer plan requires at least one drawn block.")
+    if optimization_mode == PRINTER_OPTIMIZATION_FULL:
+        structure_rows = tuple(sorted(row_map))
+    else:
+        structure_rows = tuple(range(rows))
+    pile_count = len(structure_rows)
+    compact_structure_gaps = (
+        optimization_mode == PRINTER_OPTIMIZATION_FULL
+        and merge_empty_structure_gaps
+    )
+    route_row_count = pile_count if compact_structure_gaps else rows
+
+    upper_count = (rows + 1) // 2
+    output_rows = tuple(rows - 1 - row for row in structure_rows)
+    if compact_structure_gaps:
+        top_center_out = sorted(
+            (row for row in output_rows if row < upper_count),
+            reverse=True,
+        )
+        bottom_center_out = sorted(
+            row for row in output_rows if row >= upper_count
+        )
+        depth_by_output = {
+            row: depth for depth, row in enumerate(top_center_out)
+        }
+        depth_by_output.update(
+            {
+                row: depth
+                for depth, row in enumerate(bottom_center_out)
+            }
+        )
+        structure_slots = tuple(
+            depth_by_output[row] for row in output_rows
+        )
+        band_count = max(structure_slots) + 1
+    else:
+        structure_slots = tuple(
+            upper_count - 1 - row
+            if row < upper_count
+            else row - upper_count
+            for row in output_rows
+        )
+        band_count = upper_count
+
+    band_width = rail_length + 3
+    machine_bounds_width = band_count * band_width + 2 * rail_length
+    machine_bounds_height = rows + 10
+    world_width = max(100, machine_bounds_width)
+    world_height = max(100, machine_bounds_height)
+    x_offset = world_width - machine_bounds_width
+    vertical_padding = world_height - machine_bounds_height
+    y_offset = (
+        vertical_padding // 2 + 1 if vertical_padding else 0
+    )
+
+    tape_x = x_offset + 1
+    output_first_y = y_offset + 5
+    bottom_y = y_offset + machine_bounds_height - 1
+    output_start_x = x_offset + band_count * band_width - 1
+    sink_x = world_width - 1
+    source_xs = tuple(
+        tape_x + depth * band_width + rail_length
+        for depth in structure_slots
+    )
+    first_complete_tick = (
+        logical_period
+        + output_start_x
+        - (min(source_xs) + 1)
+    )
+
+    pile_stats: list[StoragePileStats] = []
+    loaded_storage_blocks = 0
+    for pile_number, row in enumerate(structure_rows, start=1):
+        loaded_per_side = len(row_map.get(row, ())) * copies
+        loaded_storage_blocks += 2 * loaded_per_side
+        pile_stats.append(
+            StoragePileStats(
+                pile_number=pile_number,
+                source_row=row,
+                left_capacity=rail_length,
+                right_capacity=rail_length,
+                total_capacity=storage_period,
+                left_loaded=loaded_per_side,
+                right_loaded=loaded_per_side,
+                total_loaded=2 * loaded_per_side,
+            )
+        )
+
+    fixed_machine_cells = 10 * pile_count
+    total_machine_cells = fixed_machine_cells + loaded_storage_blocks
+    oversized = (
+        world_width > MAX_RECOMMENDED_DIMENSION
+        or world_height > MAX_RECOMMENDED_DIMENSION
+    )
+    fingerprint_payload = {
+        "schema": 4,
+        "printer_design": PRINTER_DESIGN_LESS_LAGGY_LARGER,
+        "rows": snapshot.rows,
+        "width": snapshot.width,
+        "height": snapshot.height,
+        "reset": reset_blocks,
+        "logical_period": logical_period,
+        "rail_length": rail_length,
+        "storage_period": storage_period,
+        "optimization_mode": optimization_mode,
+        "merge_empty_structure_gaps": merge_empty_structure_gaps,
+        "structure_rows": structure_rows,
+        "structure_slots": structure_slots,
+        "route_row_count": route_row_count,
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            fingerprint_payload,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    return PrinterPlan(
+        snapshot=snapshot,
+        reset_blocks=reset_blocks,
+        printer_design=PRINTER_DESIGN_LESS_LAGGY_LARGER,
+        optimization_mode=optimization_mode,
+        merge_empty_structure_gaps=merge_empty_structure_gaps,
+        structure_rows=structure_rows,
+        structure_slots=structure_slots,
+        route_row_count=route_row_count,
+        logical_period=logical_period,
+        storage_copies=copies,
+        storage_period=storage_period,
+        side_capacity=rail_length,
+        pile_count=pile_count,
+        pillar_count=pile_count,
+        decoder_stages=0,
+        tape_x=tape_x,
+        bottom_y=bottom_y,
+        output_start_x=output_start_x,
+        sink_x=sink_x,
+        output_first_y=output_first_y,
+        world_width=world_width,
+        world_height=world_height,
+        machine_bounds_width=machine_bounds_width,
+        machine_bounds_height=machine_bounds_height,
+        fixed_machine_cells=fixed_machine_cells,
+        loaded_storage_blocks=loaded_storage_blocks,
+        total_machine_cells=total_machine_cells,
+        first_complete_tick=first_complete_tick,
         oversized=oversized,
         piles=tuple(pile_stats),
         fingerprint=fingerprint,
@@ -466,6 +694,25 @@ def generate_level(
     cancel_event: threading.Event | None = None,
     progress: Callable[[float, str], None] | None = None,
 ) -> GeneratedLevel:
+    if plan.printer_design == PRINTER_DESIGN_LESS_LAGGY_LARGER:
+        return _generate_less_laggy_larger_level(
+            plan,
+            cancel_event=cancel_event,
+            progress=progress,
+        )
+    return _generate_smaller_laggier_level(
+        plan,
+        cancel_event=cancel_event,
+        progress=progress,
+    )
+
+
+def _generate_smaller_laggier_level(
+    plan: PrinterPlan,
+    *,
+    cancel_event: threading.Event | None = None,
+    progress: Callable[[float, str], None] | None = None,
+) -> GeneratedLevel:
     width = plan.world_width
     height = plan.world_height
     occupied: dict[int, int] = {}
@@ -591,6 +838,139 @@ def generate_level(
     for source_row in structure_rows:
         output_row = drawing_rows - 1 - source_row
         put(plan.sink_x, plan.output_first_y + output_row, 16)
+
+    cancelled()
+    if len(occupied) != plan.total_machine_cells:
+        raise AssertionError(
+            "Generated cell count does not match the printer plan: "
+            f"{len(occupied)} versus {plan.total_machine_cells}"
+        )
+
+    report(0.84, "Encoding CMMM level code")
+    code = encode_sparse_v3(
+        width,
+        height,
+        occupied,
+        cancel_event=cancel_event,
+    )
+    digest = hashlib.sha256(code.encode("utf-8")).hexdigest().upper()
+    report(1.0, "Printer code ready")
+    return GeneratedLevel(
+        code=code,
+        sha256=digest,
+        occupied_cells=len(occupied),
+        code_characters=len(code),
+        plan_fingerprint=plan.fingerprint,
+    )
+
+
+def _generate_less_laggy_larger_level(
+    plan: PrinterPlan,
+    *,
+    cancel_event: threading.Event | None = None,
+    progress: Callable[[float, str], None] | None = None,
+) -> GeneratedLevel:
+    width = plan.world_width
+    height = plan.world_height
+    occupied: dict[int, int] = {}
+    drawing_rows = plan.drawing_height
+    logical_period = plan.logical_period
+    rail_length = plan.side_capacity
+    band_width = rail_length + 3
+    upper_count = (drawing_rows + 1) // 2
+    row_map = plan.snapshot.row_map()
+    structure_count = len(plan.structure_rows)
+    minimum_source_x = (
+        plan.tape_x
+        + min(plan.structure_slots) * band_width
+        + rail_length
+    )
+
+    def cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise GenerationCancelled("Printer generation was cancelled.")
+
+    def report(fraction: float, message: str) -> None:
+        if progress is not None:
+            progress(max(0.0, min(1.0, fraction)), message)
+
+    def put(x: int, y: int, value: int) -> None:
+        if not (0 <= x < width and 0 <= y < height):
+            raise ValueError(
+                f"generated cell ({x}, {y}) is outside {width}x{height}"
+            )
+        index = y * width + x
+        existing = occupied.get(index)
+        if existing is not None:
+            raise ValueError(
+                f"generated-cell collision at ({x}, {y}): "
+                f"{existing} versus {value}"
+            )
+        occupied[index] = value
+
+    report(0.01, "Planning horizontal storage loops")
+    for pile_index, (source_row, depth) in enumerate(
+        zip(plan.structure_rows, plan.structure_slots, strict=True)
+    ):
+        cancelled()
+        output_row = drawing_rows - 1 - source_row
+        output_y = plan.output_first_y + output_row
+        base_x = plan.tape_x + depth * band_width
+        source_x = base_x + rail_length
+        phase = (source_x - minimum_source_x) % logical_period
+
+        if output_row < upper_count:
+            fixed_cells = (
+                (source_x, output_y - 5, 20),
+                (source_x + 1, output_y - 4, 20),
+                (base_x - 1, output_y - 4, 34),
+                (base_x, output_y - 3, 54),
+                (source_x, output_y - 3, 18),
+                (base_x - 1, output_y - 2, 2),
+                (source_x + 1, output_y - 2, 34),
+                (base_x, output_y - 1, 2),
+                (source_x, output_y - 1, 54),
+            )
+            left_y = output_y - 4
+            right_y = output_y - 2
+        else:
+            fixed_cells = (
+                (source_x, output_y + 1, 18),
+                (base_x, output_y + 1, 20),
+                (base_x - 1, output_y + 2, 20),
+                (source_x + 1, output_y + 2, 34),
+                (base_x, output_y + 3, 18),
+                (source_x, output_y + 3, 54),
+                (base_x - 1, output_y + 4, 34),
+                (source_x + 1, output_y + 4, 20),
+                (source_x, output_y + 5, 20),
+            )
+            right_y = output_y + 2
+            left_y = output_y + 4
+
+        for x, y, value in fixed_cells:
+            put(x, y, value)
+
+        for drawing_index, drawing_x in enumerate(
+            row_map.get(source_row, ())
+        ):
+            if drawing_index % 4096 == 0:
+                cancelled()
+            right_slot = (drawing_x - phase) % logical_period
+            left_slot = (phase - 1 - drawing_x) % logical_period
+            for copy in range(plan.storage_copies):
+                offset = copy * logical_period
+                put(base_x + left_slot + offset, left_y, 42)
+                put(base_x + 1 + right_slot + offset, right_y, 6)
+
+        sink_value = 52 if output_row == drawing_rows - 1 else 16
+        put(plan.sink_x, output_y, sink_value)
+        if pile_index % 16 == 0 or pile_index == structure_count - 1:
+            report(
+                0.05 + 0.73 * ((pile_index + 1) / structure_count),
+                f"Building horizontal tape {pile_index + 1:,} "
+                f"of {structure_count:,}",
+            )
 
     cancelled()
     if len(occupied) != plan.total_machine_cells:

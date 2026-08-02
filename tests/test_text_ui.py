@@ -11,6 +11,7 @@ from cmmm_printer_studio.app import PrinterStudioApp
 from cmmm_printer_studio.canvas_view import SelectionClipboard
 from cmmm_printer_studio.model import Bounds, PixelCommand
 from cmmm_printer_studio.printer import (
+    PRINTER_DESIGN_LESS_LAGGY_LARGER,
     PRINTER_OPTIMIZATION_FULL,
     PRINTER_OPTIMIZATION_LEGACY,
 )
@@ -150,7 +151,9 @@ class TextUiTests(unittest.TestCase):
 
         normal = SettingsDialog(
             self.root,
-            AppSettings(),
+            AppSettings(
+                printer_design=PRINTER_DESIGN_LESS_LAGGY_LARGER,
+            ),
             initial_tab="general",
             return_to_text=False,
         )
@@ -176,6 +179,10 @@ class TextUiTests(unittest.TestCase):
             PRINTER_OPTIMIZATION_LEGACY,
         )
         self.assertFalse(normal.result.merge_empty_structure_gaps)
+        self.assertEqual(
+            normal.result.printer_design,
+            PRINTER_DESIGN_LESS_LAGGY_LARGER,
+        )
 
     def test_text_settings_callback_preserves_draft_and_restores_editor(
         self,

@@ -8,10 +8,14 @@ from pathlib import Path
 
 from .printer import (
     DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS,
+    DEFAULT_PRINTER_DESIGN,
     DEFAULT_PRINTER_OPTIMIZATION,
+    PRINTER_DESIGN_LESS_LAGGY_LARGER,
+    PRINTER_DESIGN_SMALLER_LAGGIER,
     PRINTER_OPTIMIZATION_COMPACT,
     PRINTER_OPTIMIZATION_FULL,
     PRINTER_OPTIMIZATION_LEGACY,
+    SUPPORTED_PRINTER_DESIGNS,
     SUPPORTED_PRINTER_OPTIMIZATIONS,
 )
 from .text_tools import (
@@ -41,6 +45,10 @@ PRINTER_OPTIMIZATION_OPTIONS = (
         "Legacy original printer",
     ),
 )
+PRINTER_DESIGN_OPTIONS = (
+    (PRINTER_DESIGN_SMALLER_LAGGIER, "Smaller, Laggier"),
+    (PRINTER_DESIGN_LESS_LAGGY_LARGER, "Less laggy, Larger"),
+)
 DEFAULT_TEXT_FONT = DEFAULT_FONT_ID
 SUPPORTED_TEXT_FONTS = FONT_IDS
 DEFAULT_TEXT_LETTER_SPACING = DEFAULT_LETTER_SPACING
@@ -51,6 +59,7 @@ DEFAULT_TEXT_LINE_SPACING = DEFAULT_LINE_SPACING
 @dataclass(slots=True)
 class AppSettings:
     output_format: str = "V3"
+    printer_design: str = DEFAULT_PRINTER_DESIGN
     printer_optimization: str = DEFAULT_PRINTER_OPTIMIZATION
     merge_empty_structure_gaps: bool = DEFAULT_MERGE_EMPTY_STRUCTURE_GAPS
     selection_when_pen: str = SELECTION_CLEAR
@@ -71,6 +80,11 @@ class AppSettings:
             self.printer_optimization
             if self.printer_optimization in SUPPORTED_PRINTER_OPTIMIZATIONS
             else DEFAULT_PRINTER_OPTIMIZATION
+        )
+        printer_design = (
+            self.printer_design
+            if self.printer_design in SUPPORTED_PRINTER_DESIGNS
+            else DEFAULT_PRINTER_DESIGN
         )
         merge_empty_structure_gaps = (
             self.merge_empty_structure_gaps
@@ -99,6 +113,7 @@ class AppSettings:
         text_line_spacing = min(20, max(0, int(self.text_line_spacing)))
         return AppSettings(
             output_format=output_format,
+            printer_design=printer_design,
             printer_optimization=printer_optimization,
             merge_empty_structure_gaps=merge_empty_structure_gaps,
             selection_when_pen=selection_when_pen,
@@ -126,6 +141,9 @@ def load_settings(path: Path | None = None) -> AppSettings:
         raw = payload.get("settings", {})
         return AppSettings(
             output_format=str(raw.get("output_format", "V3")),
+            printer_design=str(
+                raw.get("printer_design", DEFAULT_PRINTER_DESIGN)
+            ),
             printer_optimization=str(
                 raw.get(
                     "printer_optimization",

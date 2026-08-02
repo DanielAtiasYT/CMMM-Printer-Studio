@@ -18,6 +18,8 @@ from cmmm_printer_studio.dialogs import (
 )
 from cmmm_printer_studio.model import Bounds, PixelCommand
 from cmmm_printer_studio.printer import (
+    PRINTER_DESIGN_LESS_LAGGY_LARGER,
+    PRINTER_DESIGN_SMALLER_LAGGIER,
     PRINTER_OPTIMIZATION_FULL,
     PRINTER_OPTIMIZATION_LEGACY,
     create_plan,
@@ -175,6 +177,7 @@ class TkSmokeTests(unittest.TestCase):
             "COPY CMMM CODE",
             "Save Code .txt",
             "SAVE EDITABLE PROJECT (.CMMMPS)",
+            "Smaller, Laggier",
             "Settings",
             "Information for nerds.",
         }
@@ -187,6 +190,8 @@ class TkSmokeTests(unittest.TestCase):
                 x, y, width, height = box_relative_to(button, self.root)
                 self.assertGreater(width, 1)
                 self.assertGreater(height, 1)
+                if button is app.printer_design_button:
+                    self.assertGreaterEqual(height, button.winfo_reqheight())
                 self.assertGreaterEqual(x, 0)
                 self.assertGreaterEqual(y, 0)
                 self.assertLessEqual(x + width, self.root.winfo_width())
@@ -205,6 +210,9 @@ class TkSmokeTests(unittest.TestCase):
             if isinstance(widget, (tk.Button, tk.Label))
         )
         self.assertIn("PRINTER SIZE", literal_text)
+        self.assertIn("PRINTER DESIGN", literal_text)
+        self.assertIn("Smaller, Laggier", literal_text)
+        self.assertNotIn("Less laggy, Larger", literal_text)
         self.assertNotIn("1000", literal_text)
         self.assertNotIn("WORLD SIZE", literal_text)
         self.assertNotIn("MACHINE CELLS", literal_text)
@@ -213,6 +221,120 @@ class TkSmokeTests(unittest.TestCase):
             sorted(name for name in vars(app) if name.startswith("stat_")),
             ["stat_printer_size"],
         )
+
+    def test_printer_design_toggle_persists_rebuilds_and_stays_saved(self) -> None:
+        app = self.make_app()
+        for x, y in {(0, 0), (2, 0), (2, 1), (0, 2), (1, 2), (2, 2)}:
+            app.bitmap.set(x, y, True)
+        app._refresh_plan()
+        assert app.current_plan is not None
+        smaller_plan = app.current_plan
+        smaller_size = (
+            smaller_plan.world_width,
+            smaller_plan.world_height,
+        )
+        smaller_size_text = app.stat_printer_size.get()
+        app.generated = generate_level(smaller_plan)
+        app._update_action_states()
+
+        self.assertEqual(
+            smaller_plan.printer_design,
+            PRINTER_DESIGN_SMALLER_LAGGIER,
+        )
+        self.assertEqual(
+            str(app.printer_design_button["text"]),
+            "Smaller, Laggier",
+        )
+        self.assertFalse(app.dirty)
+        self.assertEqual(app.dirty_var.get(), "Saved")
+        self.assertEqual(str(app.copy_button["state"]), "normal")
+
+        with patch(
+            "cmmm_printer_studio.app.save_settings",
+            side_effect=lambda settings: settings,
+        ) as save:
+            app.printer_design_button.invoke()
+
+            save.assert_called_once()
+            saved_settings = save.call_args.args[0]
+            self.assertEqual(
+                saved_settings.printer_design,
+                PRINTER_DESIGN_LESS_LAGGY_LARGER,
+            )
+            self.assertEqual(
+                app.settings.printer_design,
+                PRINTER_DESIGN_LESS_LAGGY_LARGER,
+            )
+            self.assertEqual(
+                str(app.printer_design_button["text"]),
+                "Less laggy, Larger",
+            )
+            assert app.current_plan is not None
+            larger_plan = app.current_plan
+            self.assertEqual(
+                larger_plan.printer_design,
+                PRINTER_DESIGN_LESS_LAGGY_LARGER,
+            )
+            self.assertNotEqual(
+                larger_plan.fingerprint,
+                smaller_plan.fingerprint,
+            )
+            self.assertNotEqual(
+                (larger_plan.world_width, larger_plan.world_height),
+                smaller_size,
+            )
+            self.assertGreaterEqual(larger_plan.world_width, smaller_size[0])
+            self.assertGreaterEqual(larger_plan.world_height, smaller_size[1])
+            self.assertEqual(
+                app.stat_printer_size.get(),
+                (
+                    f"{larger_plan.world_width:,} × "
+                    f"{larger_plan.world_height:,} blocks"
+                ),
+            )
+            self.assertIsNone(app.generated)
+            self.assertEqual(str(app.copy_button["state"]), "disabled")
+            self.assertFalse(app.dirty)
+            self.assertEqual(app.dirty_var.get(), "Saved")
+
+            app.printer_design_button.invoke()
+
+        self.assertEqual(save.call_count, 2)
+        self.assertEqual(
+            app.settings.printer_design,
+            PRINTER_DESIGN_SMALLER_LAGGIER,
+        )
+        self.assertEqual(
+            str(app.printer_design_button["text"]),
+            "Smaller, Laggier",
+        )
+        assert app.current_plan is not None
+        self.assertEqual(app.current_plan.fingerprint, smaller_plan.fingerprint)
+        self.assertEqual(
+            (app.current_plan.world_width, app.current_plan.world_height),
+            smaller_size,
+        )
+        self.assertEqual(app.stat_printer_size.get(), smaller_size_text)
+        self.assertFalse(app.dirty)
+        self.assertEqual(app.dirty_var.get(), "Saved")
+
+    def test_printer_design_toggle_is_disabled_during_generation(self) -> None:
+        app = self.make_app()
+        app._generation_thread = SimpleNamespace(is_alive=lambda: True)
+        app._update_action_states()
+
+        self.assertEqual(
+            str(app.printer_design_button["state"]),
+            "disabled",
+        )
+        with patch("cmmm_printer_studio.app.save_settings") as save:
+            app.printer_design_button.invoke()
+        save.assert_not_called()
+        self.assertEqual(
+            app.settings.printer_design,
+            PRINTER_DESIGN_SMALLER_LAGGIER,
+        )
+        app._generation_thread = None
 
     def test_boundary_lines_are_solid_yellow_and_green(self) -> None:
         app = self.make_app()
@@ -1174,6 +1296,8 @@ class TkSmokeTests(unittest.TestCase):
         overview = dialog.overview.get("1.0", "end-1c")
         code_info = dialog.code_info.get("1.0", "end-1c")
         self.assertIn("Drawing size", overview)
+        self.assertIn("Printer design", overview)
+        self.assertIn("Smaller, Laggier", overview)
         self.assertIn("Full optimizations", overview)
         self.assertIn("Skipped empty structures", overview)
         self.assertIn("Merge empty gaps", overview)
@@ -1184,6 +1308,17 @@ class TkSmokeTests(unittest.TestCase):
         self.assertIn(f"{generated.code_characters:,}", code_info)
         self.assertIn(generated.sha256, code_info)
         self.assertEqual(len(dialog.pile_tree.get_children()), 3)
+
+        larger_plan = create_plan(
+            snapshot_from_rows(["10101", "01010", "11100"]),
+            2,
+            printer_design=PRINTER_DESIGN_LESS_LAGGY_LARGER,
+        )
+        dialog.update_data(larger_plan, None)
+        self.assertIn(
+            "Less laggy, Larger",
+            dialog.overview.get("1.0", "end-1c"),
+        )
 
         dialog.update_data(None, None)
         self.assertIn(
