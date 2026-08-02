@@ -667,6 +667,7 @@ class PrinterStudioApp:
         # The generic route below also recognizes the physical Q/E virtual-key
         # codes, so transforms do not depend on the layout's produced symbol.
         self.root.bind_all("<KeyPress>", self._global_keypress, add="+")
+        self.root.bind_all("<KeyRelease>", self._global_keyrelease, add="+")
         for key in self.PAN_DIRECTIONS:
             self.root.bind_all(
                 f"<KeyPress-{key}>",
@@ -818,13 +819,37 @@ class PrinterStudioApp:
         return self._selection_transform_shortcut(event, direction)
 
     def _global_keypress(self, event: tk.Event) -> str | None:
+        if self.active_view == "preview" and self.preview_view is not None:
+            handled = self.preview_view._preview_key_press(event)
+            if handled is not None:
+                return handled
         direction = self._transform_direction_from_event(event)
         if direction is None:
             return None
         return self._selection_transform_shortcut(event, direction)
 
+    def _global_keyrelease(self, event: tk.Event) -> str | None:
+        if self.active_view != "preview" or self.preview_view is None:
+            return None
+        return self.preview_view._preview_key_release(event)
+
     def _shortcuts_blocked(self) -> bool:
         if self.active_view != "editor":
+            return True
+        grab = self.root.grab_current()
+        modal_active = grab is not None and grab is not self.root
+        return modal_active or self._typing_widget(self.root.focus_get())
+
+    def _pan_shortcuts_blocked(self) -> bool:
+        """Return whether held-key camera movement should be ignored.
+
+        Editing shortcuts intentionally remain editor-only, but the same
+        smooth WASD controller is shared by the editor and Printer Preview.
+        Keeping this check separate prevents Preview from accidentally
+        enabling drawing, selection, or history shortcuts.
+        """
+
+        if self.active_view not in {"editor", "preview"}:
             return True
         grab = self.root.grab_current()
         modal_active = grab is not None and grab is not self.root
@@ -852,7 +877,7 @@ class PrinterStudioApp:
         event: tk.Event,
         key: str,
     ) -> str | None:
-        if self._shortcuts_blocked():
+        if self._pan_shortcuts_blocked():
             return None
         key = key.casefold()
         if key not in self.PAN_DIRECTIONS:
@@ -873,10 +898,12 @@ class PrinterStudioApp:
         self._pan_keys.discard(key)
         if not self._pan_keys:
             self._stop_pan_loop()
+            if self.active_view == "preview" and self.preview_view is not None:
+                self.preview_view.finish_pan()
         return "break" if was_held else None
 
     def _pan_control_press(self, _event: tk.Event) -> None:
-        if self._shortcuts_blocked():
+        if self._pan_shortcuts_blocked():
             return
         self._pan_ctrl_down = True
 
@@ -885,6 +912,9 @@ class PrinterStudioApp:
 
     def _pan_focus_out(self, _event: tk.Event) -> None:
         self._stop_pan_loop(clear_keys=True)
+        if self.active_view == "preview" and self.preview_view is not None:
+            self.preview_view._clear_speed_keys()
+            self.preview_view.finish_pan()
 
     def _ensure_pan_loop(self) -> None:
         if self._pan_after_id is not None or not self._pan_keys:
@@ -909,7 +939,7 @@ class PrinterStudioApp:
 
     def _pan_tick(self) -> None:
         self._pan_after_id = None
-        if not self._pan_keys or self._shortcuts_blocked():
+        if not self._pan_keys or self._pan_shortcuts_blocked():
             self._stop_pan_loop(clear_keys=True)
             return
 
@@ -942,11 +972,20 @@ class PrinterStudioApp:
         if self._pan_ctrl_down:
             speed *= self.settings.fast_pan_multiplier
         distance = speed * elapsed_seconds
-        self.canvas.pan_view(
-            dx / magnitude,
-            dy / magnitude,
-            pixels=distance,
-        )
+        normalized_x = dx / magnitude
+        normalized_y = dy / magnitude
+        if self.active_view == "preview" and self.preview_view is not None:
+            self.preview_view.pan_view(
+                normalized_x,
+                normalized_y,
+                pixels=distance,
+            )
+        else:
+            self.canvas.pan_view(
+                normalized_x,
+                normalized_y,
+                pixels=distance,
+            )
 
     def _save_or_fast_pan(self, event: tk.Event) -> str | None:
         return self._pan_key_press(event, "s")
@@ -1319,6 +1358,7 @@ class PrinterStudioApp:
 
         if self.active_view != "preview":
             return
+        self._stop_pan_loop(clear_keys=True)
         self._preview_session_id += 1
         if self._preview_cancel is not None:
             self._preview_cancel.set()

@@ -70,6 +70,23 @@ class PreviewCell:
 
 
 @dataclass(frozen=True, slots=True)
+class PreviewOverviewBucket:
+    """Compact summary of occupied cells in one square world region.
+
+    Buckets are anchored to the world origin, so their positions stay stable
+    while the viewport pans. ``min_x`` and ``min_y`` identify the inclusive
+    top-left world coordinate; ``size`` is both the bucket width and height in
+    cells.
+    """
+
+    min_x: int
+    min_y: int
+    size: int
+    cell_count: int
+    mover_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class PreviewFrame:
     """Immutable snapshot suitable for drawing or comparing with another frame."""
 
@@ -80,6 +97,7 @@ class PreviewFrame:
     cells: tuple[PreviewCell, ...]
     live_cell_count: int
     mover_count: int
+    overview_buckets: tuple[PreviewOverviewBucket, ...] = ()
 
 
 @dataclass(slots=True, eq=False)
@@ -292,37 +310,70 @@ class PrinterPreviewSimulator:
     def initial_machine_bounds(self) -> Bounds:
         return self._initial_machine_bounds
 
-    def play(self, visible: Bounds | None = None) -> PreviewFrame:
+    def play(
+        self,
+        visible: Bounds | None = None,
+        *,
+        overview_bucket_size: int | None = None,
+    ) -> PreviewFrame:
+        self._validate_overview_bucket_size(overview_bucket_size)
         self._playing = True
-        return self.snapshot(visible)
+        return self.snapshot(
+            visible,
+            overview_bucket_size=overview_bucket_size,
+        )
 
-    def pause(self, visible: Bounds | None = None) -> PreviewFrame:
+    def pause(
+        self,
+        visible: Bounds | None = None,
+        *,
+        overview_bucket_size: int | None = None,
+    ) -> PreviewFrame:
+        self._validate_overview_bucket_size(overview_bucket_size)
         self._playing = False
-        return self.snapshot(visible)
+        return self.snapshot(
+            visible,
+            overview_bucket_size=overview_bucket_size,
+        )
 
-    def toggle_play(self, visible: Bounds | None = None) -> PreviewFrame:
+    def toggle_play(
+        self,
+        visible: Bounds | None = None,
+        *,
+        overview_bucket_size: int | None = None,
+    ) -> PreviewFrame:
+        self._validate_overview_bucket_size(overview_bucket_size)
         self._playing = not self._playing
-        return self.snapshot(visible)
+        return self.snapshot(
+            visible,
+            overview_bucket_size=overview_bucket_size,
+        )
 
     def reset(
         self,
         *,
         pause: bool = True,
         visible: Bounds | None = None,
+        overview_bucket_size: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PreviewFrame:
         """Restore tick zero; by default also stop animation playback."""
 
+        self._validate_overview_bucket_size(overview_bucket_size)
         if pause:
             self._playing = False
         self._restore_initial(cancel_event)
-        return self.snapshot(visible)
+        return self.snapshot(
+            visible,
+            overview_bucket_size=overview_bucket_size,
+        )
 
     def step(
         self,
         ticks: int = 1,
         *,
         visible: Bounds | None = None,
+        overview_bucket_size: int | None = None,
         cancel_event: threading.Event | None = None,
         progress: ProgressCallback | None = None,
     ) -> PreviewFrame:
@@ -335,8 +386,12 @@ class PrinterPreviewSimulator:
 
         if not isinstance(ticks, int) or isinstance(ticks, bool) or ticks < 0:
             raise ValueError("Preview ticks must be a non-negative integer.")
+        self._validate_overview_bucket_size(overview_bucket_size)
         if ticks == 0:
-            return self.snapshot(visible)
+            return self.snapshot(
+                visible,
+                overview_bucket_size=overview_bucket_size,
+            )
         for offset in range(ticks):
             self._cancelled(cancel_event)
             self._step_one(cancel_event)
@@ -347,22 +402,30 @@ class PrinterPreviewSimulator:
                     (offset + 1) / ticks,
                     f"Simulating tick {self._tick:,}",
                 )
-        return self.snapshot(visible)
+        return self.snapshot(
+            visible,
+            overview_bucket_size=overview_bucket_size,
+        )
 
     def step_if_playing(
         self,
         ticks: int = 1,
         *,
         visible: Bounds | None = None,
+        overview_bucket_size: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PreviewFrame:
         """Advance for an animation timer only when playback is active."""
 
         if not self._playing:
-            return self.snapshot(visible)
+            return self.snapshot(
+                visible,
+                overview_bucket_size=overview_bucket_size,
+            )
         return self.step(
             ticks,
             visible=visible,
+            overview_bucket_size=overview_bucket_size,
             cancel_event=cancel_event,
         )
 
@@ -371,6 +434,7 @@ class PrinterPreviewSimulator:
         tick: int,
         *,
         visible: Bounds | None = None,
+        overview_bucket_size: int | None = None,
         cancel_event: threading.Event | None = None,
         progress: ProgressCallback | None = None,
     ) -> PreviewFrame:
@@ -378,6 +442,7 @@ class PrinterPreviewSimulator:
 
         if not isinstance(tick, int) or isinstance(tick, bool) or tick < 0:
             raise ValueError("Preview tick must be a non-negative integer.")
+        self._validate_overview_bucket_size(overview_bucket_size)
         if tick < self._tick:
             playing = self._playing
             self._restore_initial(cancel_event)
@@ -385,27 +450,45 @@ class PrinterPreviewSimulator:
         return self.step(
             tick - self._tick,
             visible=visible,
+            overview_bucket_size=overview_bucket_size,
             cancel_event=cancel_event,
             progress=progress,
         )
 
-    def snapshot(self, visible: Bounds | None = None) -> PreviewFrame:
+    def snapshot(
+        self,
+        visible: Bounds | None = None,
+        *,
+        overview_bucket_size: int | None = None,
+    ) -> PreviewFrame:
         """Return an immutable frame, optionally restricted to a viewport."""
 
-        if visible is None:
-            mutable_cells: Iterable[_Cell] = self._cells.values()
-        else:
-            mutable_cells = self._visible_cells(visible)
-        cells = tuple(
-            PreviewCell(
-                cell_id=cell.cell_id,
-                cell_type=cell.cell_type,
-                direction=cell.direction,
-                x=cell.x,
-                y=cell.y,
+        self._validate_overview_bucket_size(overview_bucket_size)
+        if overview_bucket_size is not None:
+            cells: tuple[PreviewCell, ...] = ()
+            overview_buckets = self._overview_buckets(
+                visible,
+                overview_bucket_size,
             )
-            for cell in sorted(mutable_cells, key=lambda item: item.cell_id)
-        )
+        else:
+            if visible is None:
+                mutable_cells: Iterable[_Cell] = self._cells.values()
+            else:
+                mutable_cells = self._visible_cells(visible)
+            cells = tuple(
+                PreviewCell(
+                    cell_id=cell.cell_id,
+                    cell_type=cell.cell_type,
+                    direction=cell.direction,
+                    x=cell.x,
+                    y=cell.y,
+                )
+                for cell in sorted(
+                    mutable_cells,
+                    key=lambda item: item.cell_id,
+                )
+            )
+            overview_buckets = ()
         return PreviewFrame(
             tick=self._tick,
             world_width=self.plan.world_width,
@@ -414,6 +497,7 @@ class PrinterPreviewSimulator:
             cells=cells,
             live_cell_count=len(self._cells),
             mover_count=len(self._type_ids[3]),
+            overview_buckets=overview_buckets,
         )
 
     def output_rows(self) -> tuple[str, ...]:
@@ -496,6 +580,55 @@ class PrinterPreviewSimulator:
             for cell in self._cells.values()
             if min_x <= cell.x <= max_x and min_y <= cell.y <= max_y
         )
+
+    def _overview_buckets(
+        self,
+        visible: Bounds | None,
+        bucket_size: int,
+    ) -> tuple[PreviewOverviewBucket, ...]:
+        """Aggregate occupied cells without allocating render-ready cells."""
+
+        counts: dict[tuple[int, int], list[int]] = {}
+        for cell in self._cells.values():
+            if visible is not None and not visible.contains(cell.x, cell.y):
+                continue
+            key = (cell.x // bucket_size, cell.y // bucket_size)
+            bucket_counts = counts.get(key)
+            if bucket_counts is None:
+                bucket_counts = [0, 0]
+                counts[key] = bucket_counts
+            bucket_counts[0] += 1
+            if cell.cell_type == 3:
+                bucket_counts[1] += 1
+
+        return tuple(
+            PreviewOverviewBucket(
+                min_x=bucket_x * bucket_size,
+                min_y=bucket_y * bucket_size,
+                size=bucket_size,
+                cell_count=counts[(bucket_x, bucket_y)][0],
+                mover_count=counts[(bucket_x, bucket_y)][1],
+            )
+            for bucket_x, bucket_y in sorted(
+                counts,
+                key=lambda item: (item[1], item[0]),
+            )
+        )
+
+    @staticmethod
+    def _validate_overview_bucket_size(
+        overview_bucket_size: int | None,
+    ) -> None:
+        if overview_bucket_size is None:
+            return
+        if (
+            not isinstance(overview_bucket_size, int)
+            or isinstance(overview_bucket_size, bool)
+            or overview_bucket_size <= 0
+        ):
+            raise ValueError(
+                "Overview bucket size must be a positive integer."
+            )
 
     def _add(
         self,

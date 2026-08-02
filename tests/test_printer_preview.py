@@ -22,6 +22,7 @@ from cmmm_printer_studio.printer_preview import (
     CELL_TYPE_NAMES,
     PreviewCancelled,
     PreviewCell,
+    PreviewOverviewBucket,
     PrinterPreviewSimulator,
 )
 
@@ -272,6 +273,165 @@ class PrinterPreviewTests(unittest.TestCase):
         self.assertTrue(
             all(visible.contains(cell.x, cell.y) for cell in culled.cells)
         )
+
+    def test_overview_buckets_are_filtered_aggregated_and_deterministic(
+        self,
+    ) -> None:
+        plan = create_plan(snapshot_from_rows(["11111", "10101"]), 2)
+        simulator = PrinterPreviewSimulator(plan)
+        detailed = simulator.snapshot()
+        x_values = sorted({cell.x for cell in detailed.cells})
+        cutoff_x = x_values[len(x_values) // 2]
+        machine = simulator.initial_machine_bounds
+        visible = Bounds(
+            machine.min_x,
+            machine.min_y,
+            cutoff_x,
+            machine.max_y,
+        )
+        bucket_size = 16
+
+        expected_counts: dict[tuple[int, int], list[int]] = {}
+        for cell in detailed.cells:
+            if not visible.contains(cell.x, cell.y):
+                continue
+            key = (cell.x // bucket_size, cell.y // bucket_size)
+            counts = expected_counts.setdefault(key, [0, 0])
+            counts[0] += 1
+            counts[1] += int(cell.is_mover)
+        expected = tuple(
+            PreviewOverviewBucket(
+                min_x=bucket_x * bucket_size,
+                min_y=bucket_y * bucket_size,
+                size=bucket_size,
+                cell_count=expected_counts[(bucket_x, bucket_y)][0],
+                mover_count=expected_counts[(bucket_x, bucket_y)][1],
+            )
+            for bucket_x, bucket_y in sorted(
+                expected_counts,
+                key=lambda item: (item[1], item[0]),
+            )
+        )
+
+        overview = simulator.snapshot(
+            visible,
+            overview_bucket_size=bucket_size,
+        )
+        self.assertEqual(overview.cells, ())
+        self.assertEqual(overview.overview_buckets, expected)
+        self.assertEqual(
+            overview.overview_buckets,
+            simulator.snapshot(
+                visible,
+                overview_bucket_size=bucket_size,
+            ).overview_buckets,
+        )
+        self.assertEqual(overview.live_cell_count, detailed.live_cell_count)
+        self.assertEqual(overview.mover_count, detailed.mover_count)
+        self.assertGreater(sum(item.cell_count for item in expected), 0)
+        self.assertLess(
+            sum(item.cell_count for item in expected),
+            detailed.live_cell_count,
+        )
+        self.assertTrue(any(item.cell_count > 1 for item in expected))
+        with self.assertRaises(FrozenInstanceError):
+            overview.overview_buckets[0].cell_count = 99  # type: ignore[misc]
+
+    def test_overview_mode_propagates_through_control_operations(self) -> None:
+        plan = create_plan(snapshot_from_rows(["1011", "0010"]), 1)
+        simulator = PrinterPreviewSimulator(plan)
+        visible = simulator.initial_machine_bounds
+        bucket_size = 8
+
+        playing = simulator.play(
+            visible,
+            overview_bucket_size=bucket_size,
+        )
+        self.assertTrue(playing.playing)
+        self.assertEqual(playing.cells, ())
+        self.assertTrue(playing.overview_buckets)
+
+        stepped = simulator.step_if_playing(
+            2,
+            visible=visible,
+            overview_bucket_size=bucket_size,
+        )
+        self.assertEqual(stepped.tick, 2)
+        self.assertEqual(stepped.cells, ())
+        self.assertTrue(stepped.overview_buckets)
+
+        paused = simulator.pause(
+            visible,
+            overview_bucket_size=bucket_size,
+        )
+        self.assertFalse(paused.playing)
+        unchanged = simulator.step_if_playing(
+            visible=visible,
+            overview_bucket_size=bucket_size,
+        )
+        self.assertEqual(unchanged.tick, 2)
+        self.assertEqual(unchanged.cells, ())
+
+        sought = simulator.seek(
+            3,
+            visible=visible,
+            overview_bucket_size=bucket_size,
+        )
+        self.assertEqual(sought.tick, 3)
+        self.assertEqual(sought.cells, ())
+        reset = simulator.reset(
+            visible=visible,
+            overview_bucket_size=bucket_size,
+        )
+        self.assertEqual(reset.tick, 0)
+        self.assertFalse(reset.playing)
+        self.assertEqual(reset.cells, ())
+        self.assertTrue(reset.overview_buckets)
+
+    def test_overview_bucket_size_validation_precedes_state_changes(
+        self,
+    ) -> None:
+        plan = create_plan(snapshot_from_rows(["101", "010"]), 1)
+        invalid_values = (0, -1, True, 1.5, "4")
+        for value in invalid_values:
+            with self.subTest(value=value):
+                simulator = PrinterPreviewSimulator(plan)
+                simulator.step()
+                before = simulator.snapshot()
+                operations = (
+                    lambda: simulator.snapshot(
+                        overview_bucket_size=value,  # type: ignore[arg-type]
+                    ),
+                    lambda: simulator.play(
+                        overview_bucket_size=value,  # type: ignore[arg-type]
+                    ),
+                    lambda: simulator.pause(
+                        overview_bucket_size=value,  # type: ignore[arg-type]
+                    ),
+                    lambda: simulator.toggle_play(
+                        overview_bucket_size=value,  # type: ignore[arg-type]
+                    ),
+                    lambda: simulator.step(
+                        overview_bucket_size=value,  # type: ignore[arg-type]
+                    ),
+                    lambda: simulator.step_if_playing(
+                        overview_bucket_size=value,  # type: ignore[arg-type]
+                    ),
+                    lambda: simulator.seek(
+                        0,
+                        overview_bucket_size=value,  # type: ignore[arg-type]
+                    ),
+                    lambda: simulator.reset(
+                        overview_bucket_size=value,  # type: ignore[arg-type]
+                    ),
+                )
+                for operation in operations:
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "positive integer",
+                    ):
+                        operation()
+                    self.assertEqual(simulator.snapshot(), before)
 
     def test_large_sparse_world_builds_from_occupied_cells(self) -> None:
         snapshot = DrawingSnapshot(

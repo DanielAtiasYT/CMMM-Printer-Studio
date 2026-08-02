@@ -19,6 +19,7 @@ from .printer_preview import (
     PreviewCancelled,
     PreviewCell,
     PreviewFrame,
+    PreviewOverviewBucket,
     PrinterPreviewSimulator,
 )
 
@@ -123,7 +124,26 @@ class PrinterPreviewView(tk.Frame):
     MAX_ZOOM = 56.0
     BASE_TICK_MS = 120
     ANIMATION_FRAME_MS = 16
-    SPEEDS = ("0.25x", "0.5x", "1x", "2x", "4x", "8x")
+    SPEEDS = (
+        "1/8x",
+        "1/4x",
+        "1/2x",
+        "1x",
+        "2x",
+        "4x",
+        "8x",
+        "16x",
+        "32x",
+    )
+    SPEED_MULTIPLIERS = dict(
+        zip(SPEEDS, (0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0))
+    )
+    DEFAULT_SPEED = "1x"
+    MAX_OVERVIEW_BUCKETS = 8_000
+    MIN_OVERVIEW_BUCKET_PIXELS = 3.0
+    PAN_SNAPSHOT_DELAY_MS = 90
+    MIN_PLAY_ANIMATION_SECONDS = 0.004
+    MAX_PLAY_BATCH_TICKS = 256
 
     MAX_SPRITE_CACHE_ITEMS = 288
 
@@ -146,27 +166,36 @@ class PrinterPreviewView(tk.Frame):
         self._operation_thread: threading.Thread | None = None
         self._operation_cancel: threading.Event | None = None
         self._operation_visible: Bounds | None = None
+        self._operation_overview_bucket_size: int | None = None
         self._poll_after_id: str | None = None
         self._play_after_id: str | None = None
+        self._play_deadline: float | None = None
+        self._operation_playback_deadline: float | None = None
         self._animation_after_id: str | None = None
         self._render_after_id: str | None = None
+        self._pan_refresh_after_id: str | None = None
         self._animation_from_frame: PreviewFrame | None = None
         self._animation_to_frame: PreviewFrame | None = None
         self._animation_progress = 0.0
         self._animation_last_time: float | None = None
         self._animation_visible: Bounds | None = None
+        self._animation_overview_bucket_size: int | None = None
         self._pan_anchor: tuple[int, int, float, float] | None = None
         self._offset_x = 40.0
         self._offset_y = 40.0
         self._scale = 16.0
         self._lod_hidden = False
         self._last_visible: Bounds | None = None
+        self._last_overview_bucket_size: int | None = None
+        self._speed_keys_down: set[str] = set()
+        self._speed_chord_latched = False
         self._oriented_sprites: dict[tuple[int, int], tk.PhotoImage] = {}
         self._scaled_sprites: OrderedDict[
             tuple[int, int, int], tk.PhotoImage
         ] = OrderedDict()
 
-        self.speed_var = tk.StringVar(value="1x")
+        self.speed_var = tk.StringVar(value=self.DEFAULT_SPEED)
+        self.speed_var.trace_add("write", self._speed_changed)
         self.tick_var = tk.StringVar(value="Tick 0")
         self.progress_var = tk.StringVar(value="Output progress: 0%")
         self.stats_var = tk.StringVar(value="Preparing printer preview")
@@ -351,7 +380,7 @@ class PrinterPreviewView(tk.Frame):
 
         tk.Label(
             controls,
-            text="Speed",
+            text="Speed  [, / .]",
             background=self.PANEL,
             foreground=self.MUTED,
             font=("Segoe UI Semibold", 9),
@@ -360,6 +389,7 @@ class PrinterPreviewView(tk.Frame):
             controls,
             self.speed_var,
             *self.SPEEDS,
+            command=self._speed_menu_selected,
         )
         self.speed_menu.configure(
             background="#2B3541",
@@ -514,11 +544,94 @@ class PrinterPreviewView(tk.Frame):
         self.canvas.bind("<KeyPress-plus>", lambda _event: self._key(self.zoom_in))
         self.canvas.bind("<KeyPress-equal>", lambda _event: self._key(self.zoom_in))
         self.canvas.bind("<KeyPress-minus>", lambda _event: self._key(self.zoom_out))
+        self.canvas.bind("<FocusOut>", self._preview_focus_out, add="+")
 
     @staticmethod
     def _key(command: Callable[[], None]) -> str:
         command()
         return "break"
+
+    def _speed_menu_selected(self, _value: str) -> None:
+        # Return focus to the simulation so WASD and speed keys keep working
+        # immediately after someone uses the visible mouse control.
+        if self._active:
+            self.after_idle(self.canvas.focus_set)
+
+    def _speed_changed(self, *_args: object) -> None:
+        # Re-anchor catch-up timing when the multiplier changes. The current
+        # smooth transition still responds immediately through
+        # _animation_duration_seconds(); subsequent ticks use the new clock.
+        if self._playing:
+            self._play_deadline = time.monotonic()
+
+    @staticmethod
+    def _speed_direction_from_event(event: tk.Event) -> str | None:
+        for value in (
+            getattr(event, "keysym", ""),
+            getattr(event, "char", ""),
+        ):
+            key = str(value).casefold()
+            if key in {"comma", "less", ",", "<"}:
+                return "slower"
+            if key in {"period", "greater", ".", ">"}:
+                return "faster"
+        try:
+            keycode = int(getattr(event, "keycode", -1))
+        except (TypeError, ValueError):
+            return None
+        # Windows virtual-key codes keep the physical keys working under
+        # non-Latin keyboard layouts.
+        return {0xBC: "slower", 0xBE: "faster"}.get(keycode)
+
+    def _preview_key_press(self, event: tk.Event) -> str | None:
+        direction = self._speed_direction_from_event(event)
+        if direction is None or not self._active:
+            return None
+        if direction in self._speed_keys_down:
+            return "break"
+        self._speed_keys_down.add(direction)
+        if len(self._speed_keys_down) == 2:
+            self.speed_var.set(self.DEFAULT_SPEED)
+            self._speed_chord_latched = True
+        elif not self._speed_chord_latched:
+            self.adjust_speed(-1 if direction == "slower" else 1)
+        return "break"
+
+    def _preview_key_release(self, event: tk.Event) -> str | None:
+        direction = self._speed_direction_from_event(event)
+        if direction is None:
+            return None
+        was_held = direction in self._speed_keys_down
+        self._speed_keys_down.discard(direction)
+        if len(self._speed_keys_down) < 2:
+            self._speed_chord_latched = False
+        return "break" if was_held else None
+
+    def _preview_focus_out(self, _event: tk.Event) -> None:
+        self._clear_speed_keys()
+
+    def _clear_speed_keys(self) -> None:
+        self._speed_keys_down.clear()
+        self._speed_chord_latched = False
+
+    def adjust_speed(self, step: int) -> None:
+        """Move one visible speed step, clamping at 1/8x and 32x."""
+
+        if step == 0:
+            return
+        current = self.speed_var.get()
+        try:
+            index = self.SPEEDS.index(current)
+        except ValueError:
+            multiplier = self._speed_multiplier()
+            index = min(
+                range(len(self.SPEEDS)),
+                key=lambda item: abs(
+                    self.SPEED_MULTIPLIERS[self.SPEEDS[item]] - multiplier
+                ),
+            )
+        target = max(0, min(len(self.SPEEDS) - 1, index + (1 if step > 0 else -1)))
+        self.speed_var.set(self.SPEEDS[target])
 
     def activate(self) -> None:
         self._active = True
@@ -530,6 +643,8 @@ class PrinterPreviewView(tk.Frame):
     def deactivate(self) -> None:
         self._active = False
         self._playing = False
+        self._play_deadline = None
+        self._clear_speed_keys()
         self._session += 1
         self._cancel_scheduled()
         self._clear_animation()
@@ -537,6 +652,8 @@ class PrinterPreviewView(tk.Frame):
             self._operation_cancel.set()
         self._operation_cancel = None
         self._operation_visible = None
+        self._operation_overview_bucket_size = None
+        self._operation_playback_deadline = None
         self._operation_thread = None
         self.simulator = None
         self.frame = None
@@ -595,6 +712,7 @@ class PrinterPreviewView(tk.Frame):
         if self.simulator is None or not self._active:
             return
         self._playing = not self._playing
+        self._play_deadline = time.monotonic() if self._playing else None
         self._update_play_button()
         if (
             self._playing
@@ -618,6 +736,7 @@ class PrinterPreviewView(tk.Frame):
         ):
             return
         self._playing = False
+        self._play_deadline = None
         self._update_play_button()
         self._cancel_play_timer()
         self._start_operation("step", 1)
@@ -630,6 +749,7 @@ class PrinterPreviewView(tk.Frame):
         ):
             return
         self._playing = False
+        self._play_deadline = None
         self._update_play_button()
         self._cancel_play_timer()
         self._start_operation("reset")
@@ -663,19 +783,88 @@ class PrinterPreviewView(tk.Frame):
         if not self._active or not self._playing or self.simulator is None:
             return
         if self._operation_thread is None and self._animation_to_frame is None:
-            self._start_operation("step", 1)
+            ticks, deadline = self._plan_play_step()
+            self._start_operation(
+                "step",
+                ticks,
+                playback_deadline=deadline,
+            )
         else:
             self._schedule_play(20)
 
-    def _start_operation(self, kind: str, ticks: int = 0) -> None:
+    def _speed_multiplier(self) -> float:
+        """Return the selected playback multiplier, accepting old saved labels."""
+
+        label = self.speed_var.get()
+        mapped = self.SPEED_MULTIPLIERS.get(label)
+        if mapped is not None:
+            return mapped
+        # Older 1.4.x builds exposed decimal fraction labels. Keeping this
+        # fallback makes a live update resilient if Tk still owns an old value.
+        legacy = {"0.125x": 0.125, "0.25x": 0.25, "0.5x": 0.5}
+        multiplier = legacy.get(label)
+        if multiplier is None:
+            return 1.0
+        return multiplier
+
+    def _play_tick_batch(self) -> int:
+        """Batch high-speed ticks so 16x/32x are not capped by Tk's frame rate."""
+
+        return max(1, math.ceil(self._speed_multiplier() / 8.0))
+
+    def _plan_play_step(self, now: float | None = None) -> tuple[int, float]:
+        """Return a tick batch and absolute deadline on the playback clock.
+
+        Worker, polling, and rendering time are part of the requested speed,
+        not extra delay. If Tk briefly falls behind, the next batch grows just
+        enough to catch up while preserving a small visible transition.
+        """
+
+        current_time = time.monotonic() if now is None else float(now)
+        seconds_per_tick = (
+            self.BASE_TICK_MS / 1000.0 / self._speed_multiplier()
+        )
+        ticks = self._play_tick_batch()
+        deadline = self._play_deadline
+        if deadline is None:
+            deadline = current_time
+        deadline += ticks * seconds_per_tick
+        minimum_deadline = current_time + self.MIN_PLAY_ANIMATION_SECONDS
+        if deadline < minimum_deadline:
+            catch_up = math.ceil(
+                (minimum_deadline - deadline) / seconds_per_tick
+            )
+            catch_up = min(
+                catch_up,
+                max(0, self.MAX_PLAY_BATCH_TICKS - ticks),
+            )
+            ticks += catch_up
+            deadline += catch_up * seconds_per_tick
+        self._play_deadline = deadline
+        return ticks, deadline
+
+    def _operation_poll_delay_ms(self) -> int:
+        tick_ms = self.BASE_TICK_MS / self._speed_multiplier()
+        return max(1, min(12, round(tick_ms / 4.0)))
+
+    def _start_operation(
+        self,
+        kind: str,
+        ticks: int = 0,
+        *,
+        playback_deadline: float | None = None,
+    ) -> None:
         simulator = self.simulator
         if simulator is None or not self._active or self._operation_thread is not None:
             return
         session = self._session
         cancel_event = threading.Event()
         visible = self._simulation_visible_bounds()
+        overview_bucket_size = self._last_overview_bucket_size
         self._operation_cancel = cancel_event
         self._operation_visible = visible
+        self._operation_overview_bucket_size = overview_bucket_size
+        self._operation_playback_deadline = playback_deadline
         self._set_busy(True)
 
         def worker() -> None:
@@ -684,17 +873,22 @@ class PrinterPreviewView(tk.Frame):
                     payload = simulator.step(
                         ticks,
                         visible=visible,
+                        overview_bucket_size=overview_bucket_size,
                         cancel_event=cancel_event,
                     )
                 elif kind == "reset":
                     payload = simulator.reset(
                         visible=visible,
+                        overview_bucket_size=overview_bucket_size,
                         cancel_event=cancel_event,
                     )
                 elif kind == "snapshot":
                     if cancel_event.is_set():
                         raise PreviewCancelled("Preview operation cancelled")
-                    payload = simulator.snapshot(visible)
+                    payload = simulator.snapshot(
+                        visible,
+                        overview_bucket_size=overview_bucket_size,
+                    )
                 else:
                     raise ValueError(f"Unknown preview operation: {kind}")
                 self._operation_queue.put(_OperationResult(session, kind, payload))
@@ -709,7 +903,10 @@ class PrinterPreviewView(tk.Frame):
             daemon=True,
         )
         self._operation_thread.start()
-        self._poll_after_id = self.after(12, self._poll_operation)
+        self._poll_after_id = self.after(
+            self._operation_poll_delay_ms(),
+            self._poll_operation,
+        )
 
     def _poll_operation(self) -> None:
         self._poll_after_id = None
@@ -723,26 +920,42 @@ class PrinterPreviewView(tk.Frame):
                 matched = result
         if matched is None:
             if self._operation_thread is not None and self._active:
-                self._poll_after_id = self.after(12, self._poll_operation)
+                self._poll_after_id = self.after(
+                    self._operation_poll_delay_ms(),
+                    self._poll_operation,
+                )
             return
 
         operation_visible = self._operation_visible
+        operation_overview_bucket_size = self._operation_overview_bucket_size
+        operation_playback_deadline = self._operation_playback_deadline
         self._operation_thread = None
         self._operation_cancel = None
         self._operation_visible = None
+        self._operation_overview_bucket_size = None
+        self._operation_playback_deadline = None
         if matched.kind in {"step", "reset", "snapshot"}:
             assert isinstance(matched.payload, PreviewFrame)
             if matched.kind == "step" and self.frame is not None:
-                self._begin_animation(matched.payload, operation_visible)
+                self._begin_animation(
+                    matched.payload,
+                    operation_visible,
+                    operation_overview_bucket_size,
+                    operation_playback_deadline,
+                )
             else:
                 self._set_busy(False)
                 self.frame = matched.payload
                 self._render_frame()
                 self._update_stats()
-                self._after_frame_committed(operation_visible)
+                self._after_frame_committed(
+                    operation_visible,
+                    operation_overview_bucket_size,
+                )
         elif matched.kind == "error":
             self._set_busy(False)
             self._playing = False
+            self._play_deadline = None
             self._update_play_button()
             self.set_error(str(matched.payload))
         else:
@@ -752,6 +965,8 @@ class PrinterPreviewView(tk.Frame):
         self,
         target: PreviewFrame,
         operation_visible: Bounds | None,
+        operation_overview_bucket_size: int | None,
+        operation_playback_deadline: float | None,
     ) -> None:
         """Animate toward one exact simulator tick without mutating either frame."""
 
@@ -761,19 +976,35 @@ class PrinterPreviewView(tk.Frame):
             self.frame = target
             self._render_frame()
             self._update_stats()
-            self._after_frame_committed(operation_visible)
+            self._after_frame_committed(
+                operation_visible,
+                operation_overview_bucket_size,
+            )
             return
 
         self._cancel_animation_timer()
         self._animation_from_frame = source
         self._animation_to_frame = target
+        now = time.monotonic()
         self._animation_progress = 0.0
-        self._animation_last_time = time.monotonic()
+        self._animation_last_time = now
         self._animation_visible = operation_visible
-        # Rendering progress zero first is important: receiving a worker result
-        # must never visually snap a cell to its next exact grid coordinate.
+        self._animation_overview_bucket_size = operation_overview_bucket_size
+        if operation_playback_deadline is not None:
+            duration = self._animation_duration_seconds()
+            remaining = max(0.0, operation_playback_deadline - now)
+            self._animation_progress = max(
+                0.0,
+                min(1.0, 1.0 - remaining / duration),
+            )
+        # Render the clock-derived starting point first. Receiving a worker
+        # result never visually snaps a cell beyond where playback time says it
+        # should already be.
         self._render_frame()
-        self._schedule_animation_frame()
+        if self._animation_progress >= 1.0:
+            self._finish_animation()
+        else:
+            self._schedule_animation_frame()
 
     def _schedule_animation_frame(self) -> None:
         if (
@@ -783,8 +1014,30 @@ class PrinterPreviewView(tk.Frame):
         ):
             return
         self._animation_after_id = self.after(
-            self.ANIMATION_FRAME_MS,
+            self._animation_frame_delay_ms(),
             self._animation_frame,
+        )
+
+    def _animation_duration_seconds(self) -> float:
+        source = self._animation_from_frame
+        target = self._animation_to_frame
+        tick_span = 1
+        if source is not None and target is not None:
+            tick_span = max(1, abs(target.tick - source.tick))
+        return max(
+            0.001,
+            self.BASE_TICK_MS / 1000.0 * tick_span / self._speed_multiplier(),
+        )
+
+    def _animation_frame_delay_ms(self) -> int:
+        remaining_ms = (
+            self._animation_duration_seconds()
+            * (1.0 - self._animation_progress)
+            * 1000.0
+        )
+        return max(
+            1,
+            min(self.ANIMATION_FRAME_MS, round(remaining_ms / 4.0)),
         )
 
     def _animation_frame(self) -> None:
@@ -796,8 +1049,7 @@ class PrinterPreviewView(tk.Frame):
         last_time = self._animation_last_time
         self._animation_last_time = now
         elapsed = 0.0 if last_time is None else max(0.0, now - last_time)
-        speed = float(self.speed_var.get().removesuffix("x"))
-        duration = max(0.001, self.BASE_TICK_MS / 1000.0 / speed)
+        duration = self._animation_duration_seconds()
         self._animation_progress = min(
             1.0,
             self._animation_progress + elapsed / duration,
@@ -811,6 +1063,7 @@ class PrinterPreviewView(tk.Frame):
     def _finish_animation(self) -> None:
         target = self._animation_to_frame
         operation_visible = self._animation_visible
+        operation_overview_bucket_size = self._animation_overview_bucket_size
         if target is None:
             return
         self.frame = target
@@ -818,18 +1071,26 @@ class PrinterPreviewView(tk.Frame):
         self._set_busy(False)
         self._render_frame()
         self._update_stats()
-        self._after_frame_committed(operation_visible)
+        self._after_frame_committed(
+            operation_visible,
+            operation_overview_bucket_size,
+        )
 
     def _after_frame_committed(
         self,
         operation_visible: Bounds | None,
+        operation_overview_bucket_size: int | None,
     ) -> None:
         frame = self.frame
         simulator = self.simulator
         if frame is None or simulator is None or not self._active:
             return
         current_visible = self._simulation_visible_bounds()
-        if current_visible != operation_visible:
+        if (
+            current_visible != operation_visible
+            or self._last_overview_bucket_size
+            != operation_overview_bucket_size
+        ):
             self._request_snapshot()
         elif self._playing:
             self._schedule_play(0)
@@ -841,6 +1102,7 @@ class PrinterPreviewView(tk.Frame):
         self._animation_progress = 0.0
         self._animation_last_time = None
         self._animation_visible = None
+        self._animation_overview_bucket_size = None
 
     def _cancel_animation_timer(self) -> None:
         if self._animation_after_id is not None:
@@ -858,7 +1120,11 @@ class PrinterPreviewView(tk.Frame):
 
     def _cancel_scheduled(self) -> None:
         self._cancel_play_timer()
-        for name in ("_poll_after_id", "_render_after_id"):
+        for name in (
+            "_poll_after_id",
+            "_render_after_id",
+            "_pan_refresh_after_id",
+        ):
             identifier = getattr(self, name)
             if identifier is not None:
                 try:
@@ -948,6 +1214,38 @@ class PrinterPreviewView(tk.Frame):
             self._view_changed()
         return "break"
 
+    def pan_view(self, dx: float, dy: float, *, pixels: float) -> None:
+        """Move the Preview camera smoothly using the app's held-key loop."""
+
+        if not self._active or pixels <= 0:
+            return
+        self._offset_x -= float(dx) * pixels
+        self._offset_y -= float(dy) * pixels
+        self._simulation_visible_bounds()
+        self._render_frame()
+        if self._pan_refresh_after_id is None:
+            self._pan_refresh_after_id = self.after(
+                self.PAN_SNAPSHOT_DELAY_MS,
+                self._refresh_panned_viewport,
+            )
+
+    def _refresh_panned_viewport(self) -> None:
+        self._pan_refresh_after_id = None
+        if self._active:
+            self._view_changed()
+
+    def finish_pan(self) -> None:
+        """Commit the final held-key viewport after the last movement key."""
+
+        if self._pan_refresh_after_id is not None:
+            try:
+                self.after_cancel(self._pan_refresh_after_id)
+            except tk.TclError:
+                pass
+            self._pan_refresh_after_id = None
+        if self._active:
+            self._view_changed()
+
     def _on_canvas_configure(self, _event: tk.Event) -> None:
         if self._render_after_id is not None:
             try:
@@ -958,7 +1256,7 @@ class PrinterPreviewView(tk.Frame):
 
     def _finish_resize(self) -> None:
         self._render_after_id = None
-        self._render_frame()
+        self._view_changed()
 
     def _view_changed(self) -> None:
         # Keep LOD state in sync immediately even while an exact step is being
@@ -991,9 +1289,21 @@ class PrinterPreviewView(tk.Frame):
         self._lod_hidden = (
             self._scale < self.MIN_CELL_SCALE or area > self.MAX_DETAILED_AREA
         )
-        if self._lod_hidden:
-            return Bounds(-1, -1, -1, -1)
         self._last_visible = visible
+        if self._lod_hidden:
+            by_item_limit = math.ceil(
+                math.sqrt(max(1.0, area / self.MAX_OVERVIEW_BUCKETS))
+            )
+            by_pixel_size = math.ceil(
+                self.MIN_OVERVIEW_BUCKET_PIXELS / max(self._scale, self.MIN_ZOOM)
+            )
+            self._last_overview_bucket_size = max(
+                1,
+                by_item_limit,
+                by_pixel_size,
+            )
+        else:
+            self._last_overview_bucket_size = None
         return visible
 
     def _world_to_screen(self, x: float, y: float) -> tuple[float, float]:
@@ -1029,14 +1339,39 @@ class PrinterPreviewView(tk.Frame):
                 animation_to,
                 self._animation_progress,
             )
+            overview_frame = (
+                animation_from
+                if self._animation_progress < 0.5
+                else animation_to
+            )
         elif frame is not None:
             rendered_cells = frame.cells
+            overview_frame = frame
         else:
             rendered_cells = ()
-        if rendered_cells and not self._lod_hidden and self._oriented_sprites:
+            overview_frame = None
+
+        if self._lod_hidden:
+            overview_buckets = (
+                overview_frame.overview_buckets
+                if overview_frame is not None
+                else ()
+            )
+            if not overview_buckets and rendered_cells:
+                overview_buckets = self._bucket_rendered_cells(rendered_cells)
+            self._draw_overview_buckets(overview_buckets)
+            self.canvas.create_text(
+                self.canvas.winfo_width() / 2,
+                24,
+                text="Overview mode - zoom in to see individual cells",
+                fill=self.YELLOW,
+                font=("Segoe UI Semibold", 10),
+                tags="world",
+            )
+        elif rendered_cells and self._oriented_sprites:
             for cell in rendered_cells:
                 self._draw_cell(cell)
-        elif rendered_cells and not self._lod_hidden:
+        elif rendered_cells:
             self.canvas.create_text(
                 self.canvas.winfo_width() / 2,
                 self.canvas.winfo_height() / 2,
@@ -1049,16 +1384,66 @@ class PrinterPreviewView(tk.Frame):
                 font=("Segoe UI Semibold", 11),
                 tags="world",
             )
-        elif self._lod_hidden:
-            self.canvas.create_text(
-                self.canvas.winfo_width() / 2,
-                24,
-                text="Overview mode - zoom in to see individual cells",
-                fill=self.YELLOW,
-                font=("Segoe UI Semibold", 10),
-                tags="world",
-            )
+        elif overview_frame is not None and overview_frame.overview_buckets:
+            # A detailed snapshot may still be in flight immediately after
+            # zooming back in. Keep the overview visible during that handoff.
+            self._draw_overview_buckets(overview_frame.overview_buckets)
         self.canvas.tag_lower("grid")
+        self.canvas.tag_raise("guide")
+
+    def _bucket_rendered_cells(
+        self,
+        cells: tuple[PreviewCell | _RenderedCell, ...],
+    ) -> tuple[PreviewOverviewBucket, ...]:
+        """Create a temporary overview from the last detailed frame."""
+
+        size = self._last_overview_bucket_size or 1
+        counts: dict[tuple[int, int], list[int]] = {}
+        for cell in cells:
+            bucket_x = math.floor(cell.x / size) * size
+            bucket_y = math.floor(cell.y / size) * size
+            count = counts.setdefault((bucket_x, bucket_y), [0, 0])
+            count[0] += 1
+            count[1] += int(cell.cell_type == 3)
+        return tuple(
+            PreviewOverviewBucket(x, y, size, count, movers)
+            for (x, y), (count, movers) in sorted(
+                counts.items(),
+                key=lambda item: (item[0][1], item[0][0]),
+            )
+        )
+
+    def _draw_overview_buckets(
+        self,
+        buckets: tuple[PreviewOverviewBucket, ...],
+    ) -> None:
+        """Render a bounded low-detail silhouette without creating cell sprites."""
+
+        for bucket in buckets:
+            x1, y1 = self._world_to_screen(bucket.min_x, bucket.min_y)
+            x2, y2 = self._world_to_screen(
+                bucket.min_x + bucket.size,
+                bucket.min_y + bucket.size,
+            )
+            left, right = sorted((x1, x2))
+            top, bottom = sorted((y1, y2))
+            occupancy = min(
+                1.0,
+                bucket.cell_count / max(1, bucket.size * bucket.size),
+            )
+            if bucket.mover_count:
+                fill = self.CYAN if occupancy >= 0.35 else "#3596B8"
+            else:
+                fill = "#A4B7C7" if occupancy >= 0.35 else "#60798C"
+            self.canvas.create_rectangle(
+                left,
+                top,
+                right,
+                bottom,
+                fill=fill,
+                outline="",
+                tags=("world", "overview-cell"),
+            )
 
     def _draw_grid(self) -> None:
         if self._scale < 5:
@@ -1099,7 +1484,7 @@ class PrinterPreviewView(tk.Frame):
             bottom,
             outline=color,
             width=3,
-            tags="world",
+            tags=("world", "guide"),
         )
         if self._scale >= 2:
             self.canvas.create_text(
@@ -1109,7 +1494,7 @@ class PrinterPreviewView(tk.Frame):
                 anchor="sw",
                 fill=color,
                 font=("Segoe UI Semibold", 9),
-                tags="world",
+                tags=("world", "guide"),
             )
 
     def _draw_cell(self, cell: PreviewCell | _RenderedCell) -> None:

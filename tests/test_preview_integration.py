@@ -19,6 +19,7 @@ from cmmm_printer_studio.preview_view import (
 from cmmm_printer_studio.printer_preview import (
     PreviewCell,
     PreviewFrame,
+    PreviewOverviewBucket,
     PrinterPreviewSimulator,
 )
 from cmmm_printer_studio.settings import AppSettings
@@ -57,20 +58,45 @@ class _RecordingSimulator:
         self.tick = 0
         self.snapshot_bounds: list[Bounds | None] = []
         self.step_bounds: list[Bounds | None] = []
+        self.snapshot_bucket_sizes: list[int | None] = []
+        self.step_bucket_sizes: list[int | None] = []
         self._lock = threading.Lock()
 
-    def _frame(self, visible: Bounds | None) -> PreviewFrame:
+    def _frame(
+        self,
+        visible: Bounds | None,
+        overview_bucket_size: int | None = None,
+    ) -> PreviewFrame:
         all_cells = (
             PreviewCell(1, 3, 0, 1 + self.tick, 1),
             PreviewCell(2, 0, 1, 200, 200),
         )
-        cells = (
+        visible_cells = (
             all_cells
             if visible is None
             else tuple(
                 cell for cell in all_cells if visible.contains(cell.x, cell.y)
             )
         )
+        if overview_bucket_size is None:
+            cells = visible_cells
+            overview_buckets = ()
+        else:
+            counts: dict[tuple[int, int], list[int]] = {}
+            for cell in visible_cells:
+                min_x = (cell.x // overview_bucket_size) * overview_bucket_size
+                min_y = (cell.y // overview_bucket_size) * overview_bucket_size
+                count = counts.setdefault((min_x, min_y), [0, 0])
+                count[0] += 1
+                count[1] += int(cell.cell_type == 3)
+            cells = ()
+            overview_buckets = tuple(
+                PreviewOverviewBucket(x, y, overview_bucket_size, count, movers)
+                for (x, y), (count, movers) in sorted(
+                    counts.items(),
+                    key=lambda item: (item[0][1], item[0][0]),
+                )
+            )
         return PreviewFrame(
             tick=self.tick,
             world_width=300,
@@ -79,38 +105,48 @@ class _RecordingSimulator:
             cells=cells,
             live_cell_count=len(all_cells),
             mover_count=1,
+            overview_buckets=overview_buckets,
         )
 
-    def snapshot(self, visible: Bounds | None = None) -> PreviewFrame:
+    def snapshot(
+        self,
+        visible: Bounds | None = None,
+        *,
+        overview_bucket_size: int | None = None,
+    ) -> PreviewFrame:
         with self._lock:
             self.snapshot_bounds.append(visible)
-            return self._frame(visible)
+            self.snapshot_bucket_sizes.append(overview_bucket_size)
+            return self._frame(visible, overview_bucket_size)
 
     def step(
         self,
         ticks: int = 1,
         *,
         visible: Bounds | None = None,
+        overview_bucket_size: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PreviewFrame:
         if cancel_event is not None and cancel_event.is_set():
             raise AssertionError("cancelled step should not mutate")
         with self._lock:
             self.step_bounds.append(visible)
+            self.step_bucket_sizes.append(overview_bucket_size)
             self.tick += ticks
-            return self._frame(visible)
+            return self._frame(visible, overview_bucket_size)
 
     def reset(
         self,
         *,
         visible: Bounds | None = None,
+        overview_bucket_size: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PreviewFrame:
         if cancel_event is not None and cancel_event.is_set():
             raise AssertionError("cancelled reset should not mutate")
         with self._lock:
             self.tick = 0
-            return self._frame(visible)
+            return self._frame(visible, overview_bucket_size)
 
 
 class _BlockingSimulator(_RecordingSimulator):
@@ -124,6 +160,7 @@ class _BlockingSimulator(_RecordingSimulator):
         ticks: int = 1,
         *,
         visible: Bounds | None = None,
+        overview_bucket_size: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PreviewFrame:
         self.started.set()
@@ -131,6 +168,7 @@ class _BlockingSimulator(_RecordingSimulator):
         return super().step(
             ticks,
             visible=visible,
+            overview_bucket_size=overview_bucket_size,
             cancel_event=None,
         )
 
@@ -394,7 +432,7 @@ class PrinterPreviewIntegrationTests(PreviewTkTestCase):
             app.canvas._move_source_pixels,
         )
 
-    def test_editor_shortcut_routes_are_blocked_while_preview_is_active(
+    def test_editor_shortcuts_stay_blocked_but_preview_wasd_is_enabled(
         self,
     ) -> None:
         app, simulator = self.prepared_app({(0, 0), (1, 0)})
@@ -416,13 +454,47 @@ class PrinterPreviewIntegrationTests(PreviewTkTestCase):
             self.assertIsNone(app._text_shortcut(event))
             self.assertIsNone(app._fit_shortcut(event))
             self.assertIsNone(app._selection_transform_shortcut(event, "left"))
-            self.assertIsNone(app._pan_key_press(event, "w"))
+            self.assertEqual(app._pan_key_press(event, "w"), "break")
             show_text.assert_not_called()
             fit.assert_not_called()
             transform.assert_not_called()
 
         self.assertEqual(self._editor_state(app), state_before)
+        self.assertEqual(app._pan_keys, {"w"})
+        app._stop_pan_loop(clear_keys=True)
+
+    def test_preview_wasd_reuses_smooth_camera_and_live_ctrl_speed(self) -> None:
+        app, simulator = self.prepared_app({(0, 0), (1, 0)})
+        self.open_with_simulator(app, simulator)
+        assert app.preview_view is not None
+        editor_pan = (app.canvas.pan_x, app.canvas.pan_y)
+
+        event = SimpleNamespace(state=0)
+        self.assertEqual(app._pan_key_press(event, "d"), "break")
+        app._stop_pan_loop()
+        with patch.object(app.preview_view, "pan_view") as preview_pan:
+            app._advance_pan(0.1)
+            normal_distance = app.settings.pan_pixels * app.PAN_SPEED_SCALE * 0.1
+            preview_pan.assert_called_once_with(1.0, 0.0, pixels=normal_distance)
+
+            app._pan_control_press(event)
+            app._advance_pan(0.1)
+            fast_distance = normal_distance * app.settings.fast_pan_multiplier
+            self.assertEqual(preview_pan.call_args_list[-1].kwargs["pixels"], fast_distance)
+
+        self.assertEqual((app.canvas.pan_x, app.canvas.pan_y), editor_pan)
+        self.assertEqual(app._pan_key_release(event, "d"), "break")
         self.assertEqual(app._pan_keys, set())
+
+        # Speed shortcuts are app-wide inside Preview, including when keyboard
+        # focus is on one of the visible controls instead of the canvas.
+        app.preview_view.speed_var.set("1x")
+        app.preview_view.back_button.focus_force()
+        self.root.update()
+        speed_event = SimpleNamespace(keysym="period", char=".", keycode=0xBE)
+        self.assertEqual(app._global_keypress(speed_event), "break")
+        self.assertEqual(app.preview_view.speed_var.get(), "2x")
+        self.assertEqual(app._global_keyrelease(speed_event), "break")
 
     def test_return_during_background_build_discards_stale_success(self) -> None:
         app, simulator = self.prepared_app()
@@ -506,6 +578,86 @@ class PrinterPreviewViewTests(PreviewTkTestCase):
         )
         self.assertAlmostEqual(world_before[0], world_after[0])
         self.assertAlmostEqual(world_before[1], world_after[1])
+
+    def test_preview_pan_is_continuous_and_refreshes_final_viewport(self) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+        start_x, start_y = view._offset_x, view._offset_y
+
+        view.pan_view(0.6, -0.8, pixels=50.0)
+        self.assertAlmostEqual(view._offset_x, start_x - 30.0)
+        self.assertAlmostEqual(view._offset_y, start_y + 40.0)
+        self.assertIsNotNone(view._pan_refresh_after_id)
+
+        view.finish_pan()
+        self.assertIsNone(view._pan_refresh_after_id)
+        self.wait_idle(view)
+        self.assertEqual(simulator.snapshot_bounds[-1], view._last_visible)
+
+    def test_speed_menu_hotkeys_chord_and_high_speed_cadence(self) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+
+        menu = view.speed_menu["menu"]
+        end = menu.index("end")
+        assert end is not None
+        labels = tuple(menu.entrycget(index, "label") for index in range(end + 1))
+        self.assertEqual(labels, view.SPEEDS)
+
+        faster = SimpleNamespace(keysym="period", char=".", keycode=0xBE)
+        slower = SimpleNamespace(keysym="less", char="<", keycode=0xBC)
+        self.assertEqual(view._preview_key_press(faster), "break")
+        self.assertEqual(view.speed_var.get(), "2x")
+        # OS auto-repeat must not skip through the speed ladder.
+        view._preview_key_press(faster)
+        self.assertEqual(view.speed_var.get(), "2x")
+        view._preview_key_release(faster)
+
+        view.speed_var.set("8x")
+        view._preview_key_press(slower)
+        self.assertEqual(view.speed_var.get(), "4x")
+        view._preview_key_press(faster)
+        self.assertEqual(view.speed_var.get(), "1x")
+        view._preview_key_release(slower)
+        view._preview_key_release(faster)
+
+        physical_period = SimpleNamespace(keysym="NoSymbol", char="", keycode=0xBE)
+        view._preview_key_press(physical_period)
+        self.assertEqual(view.speed_var.get(), "2x")
+        view._preview_focus_out(SimpleNamespace())
+        self.assertEqual(view._speed_keys_down, set())
+
+        view.speed_var.set("32x")
+        self.assertEqual(view._play_tick_batch(), 4)
+        self.assertEqual(view._operation_poll_delay_ms(), 1)
+        view._animation_from_frame = simulator._frame(None)
+        simulator.tick = 4
+        view._animation_to_frame = simulator._frame(None)
+        self.assertAlmostEqual(view._animation_duration_seconds(), 0.015)
+        self.assertLess(view._animation_frame_delay_ms(), view.ANIMATION_FRAME_MS)
+        view._clear_animation()
+
+        view._playing = True
+        with patch.object(view, "_start_operation") as start_operation:
+            view._play_tick()
+        start_operation.assert_called_once()
+        self.assertEqual(start_operation.call_args.args, ("step", 4))
+        self.assertIsInstance(
+            start_operation.call_args.kwargs["playback_deadline"],
+            float,
+        )
+
+        view._play_deadline = 10.0
+        catch_up_ticks, catch_up_deadline = view._plan_play_step(now=10.1)
+        self.assertGreater(catch_up_ticks, 4)
+        self.assertGreaterEqual(
+            catch_up_deadline,
+            10.1 + view.MIN_PLAY_ANIMATION_SECONDS,
+        )
 
     def test_exact_sprite_rotation_is_clockwise_without_mirroring(self) -> None:
         view = self.make_view()
@@ -629,7 +781,7 @@ class PrinterPreviewViewTests(PreviewTkTestCase):
         view.load_simulator(simulator)  # type: ignore[arg-type]
         self.wait_idle(view)
 
-        view.speed_var.set("0.25x")
+        view.speed_var.set("1/4x")
         view.step()
         self.pump_until(
             lambda: 0.02 < view._animation_progress < 0.5,
@@ -647,7 +799,7 @@ class PrinterPreviewViewTests(PreviewTkTestCase):
         view.load_simulator(simulator)  # type: ignore[arg-type]
         self.wait_idle(view)
 
-        view.speed_var.set("0.5x")
+        view.speed_var.set("1/2x")
         view.toggle_play()
         self.pump_until(
             lambda: 0.02 < view._animation_progress < 0.8,
@@ -716,11 +868,17 @@ class PrinterPreviewViewTests(PreviewTkTestCase):
         self.assertEqual(simulator.tick, 0)
 
         view._scale = view.MIN_CELL_SCALE / 2
-        view._request_snapshot()
+        view._view_changed()
         self.wait_idle(view)
-        self.assertEqual(simulator.snapshot_bounds[-1], Bounds(-1, -1, -1, -1))
+        self.assertEqual(simulator.snapshot_bounds[-1], view._last_visible)
+        self.assertNotEqual(simulator.snapshot_bounds[-1], Bounds(-1, -1, -1, -1))
         self.assertEqual(view.frame.cells, ())
+        self.assertTrue(view.frame.overview_buckets)
         self.assertTrue(view._lod_hidden)
+        self.assertIsNotNone(simulator.snapshot_bucket_sizes[-1])
+        overview_items = view.canvas.find_withtag("overview-cell")
+        self.assertTrue(overview_items)
+        self.assertLessEqual(len(overview_items), view.MAX_OVERVIEW_BUCKETS)
         overview_labels = [
             view.canvas.itemcget(item, "text")
             for item in view.canvas.find_withtag("world")
