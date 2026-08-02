@@ -20,7 +20,7 @@ the source is here too so you can check it yourself
 
 ## status
 
-current version `1.4.9 Beta`
+current version `1.4.11 Beta`
 
 still working on speed for huge printers and fixing stuff
 
@@ -45,6 +45,8 @@ generate cmmm level code
 switch between smaller laggier and less laggy larger printer designs
 
 open a full printer preview and watch the machine print tick by tick
+
+optional 10 second lag heat map shows readable weighted workload hotspots without hiding block icons
 
 printer preview uses the actual original icons from your installed cmmm game
 

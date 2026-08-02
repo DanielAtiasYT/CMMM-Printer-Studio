@@ -111,6 +111,7 @@ class PrinterStudioApp:
         self._preview_thread: threading.Thread | None = None
         self._preview_after_id: str | None = None
         self._preview_restore_focus: tk.Misc | None = None
+        self._preview_start_heatmap = False
         self._pan_keys: set[str] = set()
         self._pan_ctrl_down = False
         self._pan_after_id: str | None = None
@@ -595,14 +596,35 @@ class PrinterStudioApp:
         self.printer_design_button.pack(fill="x")
         self._sync_printer_design_button()
 
+        self.preview_tools = tk.Frame(content, background=self.PANEL)
+        self.preview_tools.pack(fill="x", pady=(10, 0))
         self.preview_button = self._button(
-            content,
+            self.preview_tools,
             "PREVIEW PRINTER",
             self.show_printer_preview,
             accent=self.CYAN,
             pady=9,
         )
-        self.preview_button.pack(fill="x", pady=(10, 0))
+        self.preview_button.pack(
+            side="left",
+            fill="x",
+            expand=True,
+            padx=(0, 3),
+        )
+
+        self.heatmap_button = self._button(
+            self.preview_tools,
+            "LAG HEAT MAP  (10s)",
+            self.show_lag_heatmap,
+            accent=self.YELLOW,
+            pady=9,
+        )
+        self.heatmap_button.pack(
+            side="right",
+            fill="x",
+            expand=True,
+            padx=(3, 0),
+        )
 
     def _bind_shortcuts(self) -> None:
         self.root.bind_all(
@@ -1186,6 +1208,15 @@ class PrinterStudioApp:
                 else disabled
             )
         )
+        self.heatmap_button.configure(
+            state=(
+                normal
+                if self.current_plan is not None
+                and not generating
+                and self.active_view == "editor"
+                else disabled
+            )
+        )
         self._sync_generation_action_slot(generating)
         self.printer_design_button.configure(
             state=disabled if generating else normal
@@ -1198,7 +1229,7 @@ class PrinterStudioApp:
         """Share the minimum-height sidebar between Preview and Cancel."""
 
         if generating:
-            self.preview_button.pack_forget()
+            self.preview_tools.pack_forget()
             if not self.cancel_button.winfo_manager():
                 self.cancel_button.pack(
                     fill="x",
@@ -1207,10 +1238,16 @@ class PrinterStudioApp:
                 )
             return
         self.cancel_button.pack_forget()
-        if not self.preview_button.winfo_manager():
-            self.preview_button.pack(fill="x", pady=(10, 0))
+        if not self.preview_tools.winfo_manager():
+            self.preview_tools.pack(fill="x", pady=(10, 0))
 
     def show_printer_preview(self) -> None:
+        self._show_printer_preview(start_heatmap=False)
+
+    def show_lag_heatmap(self) -> None:
+        self._show_printer_preview(start_heatmap=True)
+
+    def _show_printer_preview(self, *, start_heatmap: bool) -> None:
         """Replace the editor with a non-destructive, exact machine preview."""
 
         if self.active_view != "editor":
@@ -1257,9 +1294,11 @@ class PrinterStudioApp:
             self.preview_view = PrinterPreviewView(
                 self.root,
                 on_back=self.hide_printer_preview,
+                on_heatmap_stopped=self._on_lag_heatmap_stopped,
             )
 
         self._preview_session_id += 1
+        self._preview_start_heatmap = start_heatmap
         session_id = self._preview_session_id
         cancel_event = threading.Event()
         work_queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -1270,12 +1309,19 @@ class PrinterStudioApp:
         self.editor_view.pack_forget()
         self.root.configure(menu="")
         self.preview_view.pack(fill="both", expand=True)
-        self.preview_view.activate()
+        self.preview_view.activate(start_heatmap=start_heatmap)
         self.preview_view.set_loading(
             0.0,
-            "Building an exact preview of the printer...",
+            (
+                "Building the printer before its 10-second workload test..."
+                if start_heatmap
+                else "Building an exact preview of the printer..."
+            ),
         )
-        self.root.title(f"Printer Preview - {APP_NAME}")
+        self.root.title(
+            f"{'Lag Heat Map' if start_heatmap else 'Printer Preview'} - "
+            f"{APP_NAME}"
+        )
         self._update_action_states()
 
         def progress(fraction: float, message: str) -> None:
@@ -1358,6 +1404,8 @@ class PrinterStudioApp:
 
         if self.active_view != "preview":
             return
+        was_heatmap = self._preview_start_heatmap
+        self._preview_start_heatmap = False
         self._stop_pan_loop(clear_keys=True)
         self._preview_session_id += 1
         if self._preview_cancel is not None:
@@ -1380,6 +1428,10 @@ class PrinterStudioApp:
         self.editor_view.pack(fill="both", expand=True)
         self._update_title()
         self._update_action_states()
+        if was_heatmap:
+            self.state_var.set(
+                "Lag heat map closed - the drawing and printer were unchanged."
+            )
 
         restore_focus = self._preview_restore_focus
         self._preview_restore_focus = None
@@ -1398,6 +1450,11 @@ class PrinterStudioApp:
                 pass
 
         self.root.after_idle(restore_editor_focus)
+
+    def _on_lag_heatmap_stopped(self) -> None:
+        self._preview_start_heatmap = False
+        if self.active_view == "preview":
+            self.root.title(f"Printer Preview - {APP_NAME}")
 
     def _preview_escape_shortcut(self, _event: tk.Event) -> str | None:
         if self.active_view != "preview":
@@ -2017,6 +2074,9 @@ class PrinterStudioApp:
                 "Ctrl+Z in Text-opened Settings: return to the text draft\n"
                 "F: Fit drawing\n"
                 "Preview Printer: watch the exact printer run tick by tick\n"
+                "Lag Heat Map: show weighted workload hotspots for 10 seconds\n"
+                "Colors rank the busiest regions and hover explains the cause\n"
+                "The heat map predicts relative work, not measured game FPS\n"
                 "GO BACK or Esc: return from Printer Preview\n"
                 "Ctrl+Enter: Generate printer code\n"
                 f"Save Project: save editable {PROJECT_EXTENSION} project\n"

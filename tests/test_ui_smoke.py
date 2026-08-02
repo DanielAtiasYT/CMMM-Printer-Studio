@@ -178,6 +178,8 @@ class TkSmokeTests(unittest.TestCase):
             "Save Code .txt",
             "SAVE EDITABLE PROJECT (.CMMMPS)",
             "Smaller, Laggier",
+            "PREVIEW PRINTER",
+            "LAG HEAT MAP  (10s)",
             "Settings",
             "Information for nerds.",
         }

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass
-from typing import Callable, Iterable
+from types import MappingProxyType
+from typing import Callable, Iterable, Mapping
 
 from .model import Bounds
 from .printer import (
@@ -30,6 +32,11 @@ CELL_TYPE_NAMES = (
     "trash",
 )
 _ALPHABET_INDEX = {character: value for value, character in enumerate(ALPHABET)}
+
+# Exact profiling clones every live cell and then visits the machine once per
+# requested tick.  Above this product the structural fallback avoids a large
+# second simulation while still showing where active mechanics are concentrated.
+MAX_EXACT_LAG_CELL_TICKS = 1_250_000
 
 
 class PreviewCancelled(RuntimeError):
@@ -100,6 +107,205 @@ class PreviewFrame:
     overview_buckets: tuple[PreviewOverviewBucket, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class LagHeatPoint:
+    """Predicted simulator workload in one square world region.
+
+    ``x`` and ``y`` are the top-left world coordinate of the region.  The
+    region's side length is :attr:`LagHeatmap.bucket_size`.  ``activity`` is a
+    compatibility name for the additive, weighted :attr:`workload` score.  It
+    is *not* a frame-rate measurement.  The raw counters remain available so a
+    UI can explain why a region is hot rather than presenting false precision.
+    ``peak_tick_workload`` captures the region's worst single sampled tick;
+    cumulative ``activity`` remains useful for sustained pressure.
+    """
+
+    x: int
+    y: int
+    activity: int
+    generator_updates: int = 0
+    rotator_updates: int = 0
+    mover_updates: int = 0
+    push_visits: int = 0
+    spawns: int = 0
+    deletes: int = 0
+    moves: int = 0
+    peak_tick_workload: int = 0
+    sample_ticks: int = 1
+
+    @property
+    def workload(self) -> int:
+        """Return additive predicted-work units for spatial aggregation."""
+
+        return self.activity
+
+    @property
+    def weighted_score(self) -> int:
+        """Explicit alias for :attr:`workload` for diagnostic consumers."""
+
+        return self.activity
+
+    @property
+    def average_tick_workload(self) -> float:
+        """Return mean predicted work per sampled tick in this region."""
+
+        return self.activity / max(1, self.sample_ticks)
+
+    @property
+    def average_workload_per_tick(self) -> float:
+        """Readable alias for :attr:`average_tick_workload`."""
+
+        return self.average_tick_workload
+
+    @property
+    def total_events(self) -> int:
+        """Return the unweighted number of recorded simulator events."""
+
+        return sum(self._counter_values)
+
+    @property
+    def grid_mutations(self) -> int:
+        """Return cell creations, deletions, and movements in this region."""
+
+        return self.spawns + self.deletes + self.moves
+
+    @property
+    def workload_breakdown(self) -> tuple[tuple[str, int], ...]:
+        """Return weighted work by cause in stable display order."""
+
+        return _lag_workload_breakdown(self._counter_values)
+
+    @property
+    def dominant_cause(self) -> str:
+        """Return the cause contributing the most weighted work."""
+
+        return _dominant_lag_cause(self.workload_breakdown)
+
+    @property
+    def _counter_values(self) -> tuple[int, ...]:
+        return (
+            self.generator_updates,
+            self.rotator_updates,
+            self.mover_updates,
+            self.push_visits,
+            self.spawns,
+            self.deletes,
+            self.moves,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LagHeatmap:
+    """Immutable, deterministic activity profile for a simulated tick range.
+
+    This is a predicted-work estimate rather than a measurement of frame rate
+    in CMMM.  ``reference_activity`` is the nearest-rank 95th percentile
+    of non-empty points; renderers can clamp their hottest colour there so one
+    extreme push chain does not make the rest of the machine look inactive.
+    ``approximate`` identifies the bounded structural fallback used when an
+    exact cloned run would exceed :data:`MAX_EXACT_LAG_CELL_TICKS`.
+    ``warmup_ticks`` is the unrecorded lead-in used before the sample.
+    ``peak_tick_workload`` is the highest concurrent whole-map work in one
+    sampled tick, not the sum of independent regional peaks.
+    """
+
+    ticks: int
+    bucket_size: int
+    points: tuple[LagHeatPoint, ...]
+    total_activity: int
+    peak_activity: int
+    reference_activity: int
+    approximate: bool = False
+    warmup_ticks: int = 0
+    peak_tick_workload: int = 0
+
+    @property
+    def workload(self) -> int:
+        """Return total additive predicted-work units for the sample."""
+
+        return self.total_activity
+
+    @property
+    def weighted_score(self) -> int:
+        """Explicit alias for :attr:`workload`."""
+
+        return self.total_activity
+
+    @property
+    def average_tick_workload(self) -> float:
+        """Return mean predicted work across the whole map per sample tick."""
+
+        return self.total_activity / max(1, self.ticks)
+
+    @property
+    def average_workload_per_tick(self) -> float:
+        """Readable alias for :attr:`average_tick_workload`."""
+
+        return self.average_tick_workload
+
+    @property
+    def total_events(self) -> int:
+        """Return the unweighted number of recorded simulator events."""
+
+        return sum(point.total_events for point in self.points)
+
+    @property
+    def total_generator_updates(self) -> int:
+        return sum(point.generator_updates for point in self.points)
+
+    @property
+    def total_rotator_updates(self) -> int:
+        return sum(point.rotator_updates for point in self.points)
+
+    @property
+    def total_mover_updates(self) -> int:
+        return sum(point.mover_updates for point in self.points)
+
+    @property
+    def total_push_visits(self) -> int:
+        return sum(point.push_visits for point in self.points)
+
+    @property
+    def total_spawns(self) -> int:
+        return sum(point.spawns for point in self.points)
+
+    @property
+    def total_deletes(self) -> int:
+        return sum(point.deletes for point in self.points)
+
+    @property
+    def total_moves(self) -> int:
+        return sum(point.moves for point in self.points)
+
+    @property
+    def total_grid_mutations(self) -> int:
+        """Return all recorded cell creations, deletions, and movements."""
+
+        return self.total_spawns + self.total_deletes + self.total_moves
+
+    @property
+    def workload_breakdown(self) -> tuple[tuple[str, int], ...]:
+        """Return total weighted work by cause in stable display order."""
+
+        return _lag_workload_breakdown(
+            (
+                self.total_generator_updates,
+                self.total_rotator_updates,
+                self.total_mover_updates,
+                self.total_push_visits,
+                self.total_spawns,
+                self.total_deletes,
+                self.total_moves,
+            )
+        )
+
+    @property
+    def dominant_cause(self) -> str:
+        """Return the cause contributing the most weighted work."""
+
+        return _dominant_lag_cause(self.workload_breakdown)
+
+
 @dataclass(slots=True, eq=False)
 class _Cell:
     cell_id: int
@@ -125,6 +331,190 @@ class _PushParent:
     cell: _Cell
     new_x: int
     new_y: int
+
+
+_LAG_GENERATOR = 0
+_LAG_ROTATOR = 1
+_LAG_MOVER = 2
+_LAG_PUSH = 3
+_LAG_SPAWN = 4
+_LAG_DELETE = 5
+_LAG_MOVE = 6
+_LAG_COUNTER_COUNT = 7
+
+# Relative work in the sparse simulator, deliberately expressed as small
+# integer units rather than fake milliseconds.  Generator/mover updates are
+# the baseline. Rotators scan four neighbours. A push visit performs several
+# rule checks and grid lookups, while mutations update the grid, cell registry,
+# type index, and (for movement) coordinates.  The model is meant to rank hot
+# regions repeatably; it does not claim to reproduce a particular PC's FPS.
+LAG_WORK_WEIGHTS: Mapping[str, int] = MappingProxyType(
+    {
+        "generator": 1,
+        "rotator": 3,
+        "mover": 1,
+        "push": 5,
+        "spawn": 8,
+        "delete": 7,
+        "move": 6,
+    }
+)
+_LAG_CAUSES = tuple(LAG_WORK_WEIGHTS)
+_LAG_WEIGHTS = tuple(LAG_WORK_WEIGHTS.values())
+
+
+def _lag_workload_breakdown(
+    counters: tuple[int, ...],
+) -> tuple[tuple[str, int], ...]:
+    return tuple(
+        (cause, count * weight)
+        for cause, count, weight in zip(
+            _LAG_CAUSES,
+            counters,
+            _LAG_WEIGHTS,
+            strict=True,
+        )
+    )
+
+
+def _dominant_lag_cause(
+    breakdown: tuple[tuple[str, int], ...],
+) -> str:
+    if not breakdown or not any(score for _, score in breakdown):
+        return "none"
+    # ``max`` keeps the first cause on ties, making the result deterministic.
+    return max(breakdown, key=lambda item: item[1])[0]
+
+
+class _LagActivityRecorder:
+    """Bounded spatial counters enabled only for lag profiling."""
+
+    __slots__ = (
+        "bucket_size",
+        "_counts",
+        "_current_tick_workloads",
+        "_current_tick_total",
+        "_peak_tick_workloads",
+        "_peak_tick_total",
+    )
+
+    def __init__(self, bucket_size: int) -> None:
+        self.bucket_size = bucket_size
+        self._counts: dict[tuple[int, int], list[int]] = {}
+        self._current_tick_workloads: dict[tuple[int, int], int] = {}
+        self._current_tick_total = 0
+        self._peak_tick_workloads: dict[tuple[int, int], int] = {}
+        self._peak_tick_total = 0
+
+    def record(
+        self,
+        x: int,
+        y: int,
+        counter: int,
+        amount: int = 1,
+    ) -> None:
+        size = self.bucket_size
+        key = ((x // size) * size, (y // size) * size)
+        counts = self._counts.get(key)
+        if counts is None:
+            counts = [0] * _LAG_COUNTER_COUNT
+            self._counts[key] = counts
+        counts[counter] += amount
+        workload = amount * _LAG_WEIGHTS[counter]
+        self._current_tick_workloads[key] = (
+            self._current_tick_workloads.get(key, 0) + workload
+        )
+        self._current_tick_total += workload
+
+    def commit_tick(self) -> None:
+        """Commit current work to per-region and whole-map tick peaks."""
+
+        for key, workload in self._current_tick_workloads.items():
+            self._peak_tick_workloads[key] = max(
+                workload,
+                self._peak_tick_workloads.get(key, 0),
+            )
+        self._peak_tick_total = max(
+            self._peak_tick_total,
+            self._current_tick_total,
+        )
+        self._current_tick_workloads.clear()
+        self._current_tick_total = 0
+
+    def finish(
+        self,
+        ticks: int,
+        *,
+        approximate: bool = False,
+        warmup_ticks: int = 0,
+    ) -> LagHeatmap:
+        # Direct recorder fixtures and future callers remain safe if they
+        # finish one exact tick without an explicit commit. Structural counts
+        # represent all projected ticks at once and are normalized below.
+        if not approximate and self._current_tick_workloads:
+            self.commit_tick()
+
+        points = tuple(
+            LagHeatPoint(
+                x=x,
+                y=y,
+                activity=sum(
+                    count * weight
+                    for count, weight in zip(
+                        counts,
+                        _LAG_WEIGHTS,
+                        strict=True,
+                    )
+                ),
+                generator_updates=counts[_LAG_GENERATOR],
+                rotator_updates=counts[_LAG_ROTATOR],
+                mover_updates=counts[_LAG_MOVER],
+                push_visits=counts[_LAG_PUSH],
+                spawns=counts[_LAG_SPAWN],
+                deletes=counts[_LAG_DELETE],
+                moves=counts[_LAG_MOVE],
+                peak_tick_workload=(
+                    (sum(
+                        count * weight
+                        for count, weight in zip(
+                            counts,
+                            _LAG_WEIGHTS,
+                            strict=True,
+                        )
+                    ) + ticks - 1) // ticks
+                    if approximate
+                    else self._peak_tick_workloads.get((x, y), 0)
+                ),
+                sample_ticks=ticks,
+            )
+            for (x, y), counts in sorted(
+                self._counts.items(),
+                key=lambda item: (item[0][1], item[0][0]),
+            )
+        )
+        activities = sorted(point.activity for point in points)
+        total = sum(activities)
+        peak = activities[-1] if activities else 0
+        if activities:
+            reference_index = max(0, math.ceil(len(activities) * 0.95) - 1)
+            reference = activities[reference_index]
+        else:
+            reference = 0
+        return LagHeatmap(
+            ticks=ticks,
+            bucket_size=self.bucket_size,
+            points=points,
+            total_activity=total,
+            peak_activity=peak,
+            reference_activity=reference,
+            approximate=approximate,
+            warmup_ticks=warmup_ticks,
+            peak_tick_workload=(
+                (total + ticks - 1) // ticks
+                if approximate
+                else self._peak_tick_total
+            ),
+        )
 
 
 ProgressCallback = Callable[[float, str], None]
@@ -236,9 +626,14 @@ class PrinterPreviewSimulator:
             progress=progress,
         )
 
-    def clone(self) -> PrinterPreviewSimulator:
+    def clone(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> PrinterPreviewSimulator:
         """Clone the current simulation without regenerating or decoding code."""
 
+        self._cancelled(cancel_event)
         clone = object.__new__(type(self))
         clone.plan = self.plan
         clone.generated_level = self.generated_level
@@ -247,7 +642,9 @@ class PrinterPreviewSimulator:
         clone._cells = {}
         clone._grid = {}
         clone._type_ids = [set() for _ in range(9)]
-        for source in self._cells.values():
+        for index, source in enumerate(self._cells.values()):
+            if index % 4096 == 0:
+                self._cancelled(cancel_event)
             cell = _Cell(
                 source.cell_id,
                 source.cell_type,
@@ -264,6 +661,363 @@ class PrinterPreviewSimulator:
         clone._tick = self._tick
         clone._playing = self._playing
         return clone
+
+    def analyze_lag(
+        self,
+        ticks: int,
+        *,
+        warmup_ticks: int = 0,
+        max_buckets: int = 8_000,
+        cancel_event: threading.Event | None = None,
+        progress: ProgressCallback | None = None,
+    ) -> LagHeatmap:
+        """Profile update pressure on a clone without changing this simulator.
+
+        The counters cover active generator, rotator, and mover updates; every
+        cell visited by push propagation; and each spawn, deletion, and move.
+        They deliberately measure deterministic mechanics work rather than
+        wall-clock time, which makes profiles repeatable across computers.
+
+        ``warmup_ticks`` advances the clone without recording work before the
+        requested sample. This lets callers profile later printer stages while
+        preserving the source simulator. Spatial counters are grouped before
+        the first tick so even a maximum size world can never allocate more
+        than ``max_buckets`` heat points. Large cell-tick workloads use a
+        deterministic structural estimate and mark the returned heatmap as
+        approximate instead of cloning the entire live machine for every
+        requested tick.
+        """
+
+        if not isinstance(ticks, int) or isinstance(ticks, bool) or ticks <= 0:
+            raise ValueError("Lag analysis ticks must be a positive integer.")
+        if (
+            not isinstance(warmup_ticks, int)
+            or isinstance(warmup_ticks, bool)
+            or warmup_ticks < 0
+        ):
+            raise ValueError(
+                "Lag analysis warmup ticks must be a non-negative integer."
+            )
+        if (
+            not isinstance(max_buckets, int)
+            or isinstance(max_buckets, bool)
+            or max_buckets <= 0
+        ):
+            raise ValueError(
+                "Lag analysis max buckets must be a positive integer."
+            )
+
+        self._cancelled(cancel_event)
+        if progress is not None:
+            progress(0.0, "Preparing lag heatmap")
+        bucket_size = self._lag_bucket_size(
+            self.plan.world_width,
+            self.plan.world_height,
+            max_buckets,
+        )
+        total_ticks = warmup_ticks + ticks
+        if len(self._cells) * total_ticks > MAX_EXACT_LAG_CELL_TICKS:
+            return self._estimate_lag_structure(
+                ticks,
+                warmup_ticks=warmup_ticks,
+                bucket_size=bucket_size,
+                cancel_event=cancel_event,
+                progress=progress,
+            )
+
+        working = self.clone(cancel_event=cancel_event)
+        recorder = _LagActivityRecorder(bucket_size)
+        report_every = max(1, total_ticks // 100)
+        for offset in range(warmup_ticks):
+            self._cancelled(cancel_event)
+            working._step_one(cancel_event)
+            completed = offset + 1
+            if progress is not None and (
+                completed == warmup_ticks or completed % report_every == 0
+            ):
+                progress(
+                    completed / total_ticks,
+                    f"Warming up lag sample {completed:,} of "
+                    f"{warmup_ticks:,} ticks",
+                )
+        for offset in range(ticks):
+            self._cancelled(cancel_event)
+            working._step_one(cancel_event, activity=recorder)
+            recorder.commit_tick()
+            completed = warmup_ticks + offset + 1
+            if progress is not None and (
+                offset == ticks - 1 or completed % report_every == 0
+            ):
+                progress(
+                    completed / total_ticks,
+                    f"Analyzing lag tick {offset + 1:,} of {ticks:,}",
+                )
+        self._cancelled(cancel_event)
+        return recorder.finish(ticks, warmup_ticks=warmup_ticks)
+
+    def _estimate_lag_structure(
+        self,
+        ticks: int,
+        *,
+        warmup_ticks: int,
+        bucket_size: int,
+        cancel_event: threading.Event | None,
+        progress: ProgressCallback | None,
+    ) -> LagHeatmap:
+        """Return a fast, nonmutating estimate from current active mechanics."""
+
+        recorder = _LagActivityRecorder(bucket_size)
+        active_types = (0, 1, 2, 3)
+        active_count = sum(
+            len(self._type_ids[cell_type]) for cell_type in active_types
+        )
+        pushers = len(self._type_ids[0]) + len(self._type_ids[3])
+        # Keep the fallback's extra chain scan bounded independently of world
+        # size while retaining more detail when only a few pushers exist.
+        push_visit_limit = max(
+            2,
+            min(64, 2_000_000 // max(1, pushers)),
+        )
+        processed = 0
+
+        for cell_type in active_types:
+            # Counts are commutative and ``finish`` sorts bucket keys, so set
+            # iteration stays deterministic while allowing cancellation before
+            # any potentially huge intermediate sort on maximum-size printers.
+            for cell_id in self._type_ids[cell_type]:
+                self._cancelled(cancel_event)
+                cell = self._cells.get(cell_id)
+                if cell is None:
+                    continue
+
+                if cell_type == 0:
+                    recorder.record(
+                        cell.x,
+                        cell.y,
+                        _LAG_GENERATOR,
+                        ticks,
+                    )
+                    dx, dy = OFFSETS[cell.direction]
+                    source = self._grid.get((cell.x - dx, cell.y - dy))
+                    front = self._grid.get((cell.x + dx, cell.y + dy))
+                    if source is not None and front is None:
+                        recorder.record(
+                            cell.x + dx,
+                            cell.y + dy,
+                            _LAG_SPAWN,
+                            ticks,
+                        )
+                    elif source is not None and front is not None:
+                        front_vacated = self._estimate_structural_push(
+                            front,
+                            cell.direction,
+                            1,
+                            cell,
+                            dont_push=False,
+                            recorder=recorder,
+                            amount=ticks,
+                            visit_limit=push_visit_limit,
+                            cancel_event=cancel_event,
+                        )
+                        if front_vacated:
+                            recorder.record(
+                                front.x,
+                                front.y,
+                                _LAG_SPAWN,
+                                ticks,
+                            )
+                elif cell_type in (1, 2):
+                    recorder.record(
+                        cell.x,
+                        cell.y,
+                        _LAG_ROTATOR,
+                        ticks,
+                    )
+                else:
+                    recorder.record(
+                        cell.x,
+                        cell.y,
+                        _LAG_MOVER,
+                        ticks,
+                    )
+                    self._estimate_structural_push(
+                        cell,
+                        cell.direction,
+                        0,
+                        cell,
+                        dont_push=True,
+                        recorder=recorder,
+                        amount=ticks,
+                        visit_limit=push_visit_limit,
+                        cancel_event=cancel_event,
+                    )
+
+                processed += 1
+                if processed % 4096 == 0:
+                    self._cancelled(cancel_event)
+                    if progress is not None:
+                        progress(
+                            processed / max(1, active_count),
+                            "Estimating lag on a large printer",
+                        )
+                    self._cancelled(cancel_event)
+
+        self._cancelled(cancel_event)
+        if progress is not None:
+            progress(1.0, "Large-printer lag estimate ready")
+        self._cancelled(cancel_event)
+        return recorder.finish(
+            ticks,
+            approximate=True,
+            warmup_ticks=warmup_ticks,
+        )
+
+    def _estimate_structural_push(
+        self,
+        cell: _Cell,
+        direction: int,
+        force: int,
+        original: _Cell,
+        *,
+        dont_push: bool,
+        recorder: _LagActivityRecorder,
+        amount: int,
+        visit_limit: int,
+        cancel_event: threading.Event | None,
+    ) -> bool:
+        """Record one bounded, nonmutating push projection.
+
+        The exact simulator is still authoritative. This helper mirrors its
+        straight-line decisions against the current static grid so the large
+        fallback can include likely chain traversal and grid mutations without
+        cloning or evolving the machine. It returns whether the entry cell is
+        projected to vacate its location, which lets generators include a
+        likely spawn. No projection can exceed ``visit_limit`` cells.
+        """
+
+        parents: list[_PushParent] = []
+        entry = cell
+        current = cell
+        current_force = force
+        current_dont_push = dont_push
+        visits = 0
+        entry_vacated = False
+
+        while True:
+            recorder.record(current.x, current.y, _LAG_PUSH, amount)
+            visits += 1
+            if visits % 64 == 0:
+                self._cancelled(cancel_event)
+            if visits >= visit_limit:
+                return False
+            if current.cell_id not in self._cells:
+                result = (False, False)
+                break
+            if current.cell_type == 8:
+                result = (
+                    (True, True)
+                    if current_force > 0
+                    else (False, False)
+                )
+                break
+            if current.cell_type == 6:
+                result = (False, False)
+                break
+            if current.cell_type == 4 and direction not in (
+                current.direction,
+                (current.direction + 2) % 4,
+            ):
+                result = (False, False)
+                break
+            if (
+                current.cell_type == 0
+                and original is current
+                and not current_dont_push
+            ):
+                result = (False, False)
+                break
+
+            if current.cell_type == 3:
+                if direction == current.direction:
+                    current_force += 1
+                elif (direction + 2) % 4 == current.direction:
+                    current_force -= 1
+
+            dx, dy = OFFSETS[direction]
+            new_x, new_y = current.x + dx, current.y + dy
+            if not (
+                0 <= new_x < self.plan.world_width
+                and 0 <= new_y < self.plan.world_height
+            ):
+                result = (False, False)
+                break
+            if original is current and not current_dont_push:
+                result = (True, False)
+                break
+            if current_force < 1:
+                result = (False, False)
+                break
+
+            target = self._grid.get((new_x, new_y))
+            if target is None:
+                recorder.record(new_x, new_y, _LAG_MOVE, amount)
+                entry_vacated = current is entry
+                result = (True, False)
+                break
+
+            parents.append(_PushParent(current, new_x, new_y))
+            current = target
+            current_dont_push = False
+
+        while parents:
+            parent = parents.pop()
+            success, delete_caller = result
+            if delete_caller:
+                recorder.record(
+                    parent.cell.x,
+                    parent.cell.y,
+                    _LAG_DELETE,
+                    amount,
+                )
+                if parent.cell is entry:
+                    entry_vacated = True
+                result = (True, False)
+            elif success:
+                recorder.record(
+                    parent.new_x,
+                    parent.new_y,
+                    _LAG_MOVE,
+                    amount,
+                )
+                if parent.cell is entry:
+                    entry_vacated = True
+                result = (True, False)
+            else:
+                result = (False, False)
+
+        return entry_vacated
+
+    @staticmethod
+    def _lag_bucket_size(
+        world_width: int,
+        world_height: int,
+        max_buckets: int,
+    ) -> int:
+        """Return a square bucket size with a hard whole-world point bound."""
+
+        area_per_bucket = (
+            world_width * world_height + max_buckets - 1
+        ) // max_buckets
+        size = max(1, math.isqrt(max(1, area_per_bucket)))
+        if size * size < area_per_bucket:
+            size += 1
+        while (
+            (world_width + size - 1) // size
+            * ((world_height + size - 1) // size)
+            > max_buckets
+        ):
+            size += 1
+        return size
 
     @property
     def tick(self) -> int:
@@ -636,22 +1390,37 @@ class PrinterPreviewSimulator:
         direction: int,
         x: int,
         y: int,
+        activity: _LagActivityRecorder | None = None,
     ) -> _Cell:
         cell = _Cell(self._next_id, cell_type, direction, x, y)
         self._next_id += 1
         self._cells[cell.cell_id] = cell
         self._grid[(x, y)] = cell
         self._type_ids[cell_type].add(cell.cell_id)
+        if activity is not None:
+            activity.record(x, y, _LAG_SPAWN)
         return cell
 
-    def _delete(self, cell: _Cell) -> None:
+    def _delete(
+        self,
+        cell: _Cell,
+        activity: _LagActivityRecorder | None = None,
+    ) -> None:
         if self._cells.pop(cell.cell_id, None) is None:
             return
+        if activity is not None:
+            activity.record(cell.x, cell.y, _LAG_DELETE)
         if self._grid.get((cell.x, cell.y)) is cell:
             self._grid.pop((cell.x, cell.y), None)
         self._type_ids[cell.cell_type].discard(cell.cell_id)
 
-    def _move(self, cell: _Cell, x: int, y: int) -> None:
+    def _move(
+        self,
+        cell: _Cell,
+        x: int,
+        y: int,
+        activity: _LagActivityRecorder | None = None,
+    ) -> None:
         if cell.cell_id not in self._cells:
             return
         if self._grid.get((cell.x, cell.y)) is cell:
@@ -659,6 +1428,8 @@ class PrinterPreviewSimulator:
         self._grid[(x, y)] = cell
         cell.x = x
         cell.y = y
+        if activity is not None:
+            activity.record(x, y, _LAG_MOVE)
 
     def _ordered(self, cell_type: int, direction: int) -> list[_Cell]:
         cells = [
@@ -686,7 +1457,11 @@ class PrinterPreviewSimulator:
             )
         return cells
 
-    def _generator_step(self, cell: _Cell) -> None:
+    def _generator_step(
+        self,
+        cell: _Cell,
+        activity: _LagActivityRecorder | None = None,
+    ) -> None:
         if cell.cell_id not in self._cells:
             return
         dx, dy = OFFSETS[cell.direction]
@@ -708,12 +1483,18 @@ class PrinterPreviewSimulator:
                 1,
                 cell,
                 dont_push=False,
+                activity=activity,
             )
             if not success and not delete_caller:
                 return
         if self._grid.get(front) is not None:
             return
-        self._add(source.cell_type, source.direction, *front)
+        self._add(
+            source.cell_type,
+            source.direction,
+            *front,
+            activity=activity,
+        )
 
     def _rotate(self, cell: _Cell, amount: int) -> None:
         for dx, dy in OFFSETS:
@@ -729,6 +1510,7 @@ class PrinterPreviewSimulator:
         original: _Cell,
         *,
         dont_push: bool,
+        activity: _LagActivityRecorder | None = None,
     ) -> tuple[bool, bool]:
         """Iterative equivalent of CMMM's recursive straight-line push."""
 
@@ -739,6 +1521,8 @@ class PrinterPreviewSimulator:
         depth = 0
 
         while True:
+            if activity is not None:
+                activity.record(current.x, current.y, _LAG_PUSH)
             if current.cell_id not in self._cells:
                 result = (False, False)
                 break
@@ -791,7 +1575,12 @@ class PrinterPreviewSimulator:
 
             target = self._grid.get((new_x, new_y))
             if target is None:
-                self._move(current, new_x, new_y)
+                self._move(
+                    current,
+                    new_x,
+                    new_y,
+                    activity=activity,
+                )
                 result = (True, False)
                 break
 
@@ -805,10 +1594,15 @@ class PrinterPreviewSimulator:
             parent = parents.pop()
             success, delete_caller = result
             if delete_caller:
-                self._delete(parent.cell)
+                self._delete(parent.cell, activity=activity)
                 result = (True, False)
             elif success:
-                self._move(parent.cell, parent.new_x, parent.new_y)
+                self._move(
+                    parent.cell,
+                    parent.new_x,
+                    parent.new_y,
+                    activity=activity,
+                )
                 result = (True, False)
             else:
                 result = (False, False)
@@ -840,12 +1634,15 @@ class PrinterPreviewSimulator:
     def _step_one(
         self,
         cancel_event: threading.Event | None,
+        activity: _LagActivityRecorder | None = None,
     ) -> None:
         self._tick += 1
         processed = 0
         for direction in UPDATE_DIRECTIONS:
             for cell in self._ordered(0, direction):
-                self._generator_step(cell)
+                if activity is not None:
+                    activity.record(cell.x, cell.y, _LAG_GENERATOR)
+                self._generator_step(cell, activity=activity)
                 processed += 1
                 if processed % 4096 == 0:
                     self._cancelled(cancel_event)
@@ -853,16 +1650,31 @@ class PrinterPreviewSimulator:
         for cell_id in sorted(self._type_ids[1]):
             cell = self._cells.get(cell_id)
             if cell is not None:
+                if activity is not None:
+                    activity.record(cell.x, cell.y, _LAG_ROTATOR)
                 self._rotate(cell, 1)
+                processed += 1
+                if processed % 4096 == 0:
+                    self._cancelled(cancel_event)
         for cell_id in sorted(self._type_ids[2]):
             cell = self._cells.get(cell_id)
             if cell is not None:
+                if activity is not None:
+                    activity.record(cell.x, cell.y, _LAG_ROTATOR)
                 self._rotate(cell, -1)
+                processed += 1
+                if processed % 4096 == 0:
+                    self._cancelled(cancel_event)
 
         for direction in UPDATE_DIRECTIONS:
             for cell in self._ordered(3, direction):
                 if cell.cell_id not in self._cells:
                     continue
+                if activity is not None:
+                    activity.record(cell.x, cell.y, _LAG_MOVER)
+                processed += 1
+                if processed % 4096 == 0:
+                    self._cancelled(cancel_event)
                 if cell.suppressed:
                     cell.suppressed = False
                     continue
@@ -873,11 +1685,9 @@ class PrinterPreviewSimulator:
                     0,
                     cell,
                     dont_push=True,
+                    activity=activity,
                 )
                 cell.suppressed = False
-                processed += 1
-                if processed % 4096 == 0:
-                    self._cancelled(cancel_event)
 
     @staticmethod
     def _cancelled(cancel_event: threading.Event | None) -> None:

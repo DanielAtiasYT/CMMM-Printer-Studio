@@ -16,6 +16,7 @@ from .cmmm_sprites import (
 )
 from .model import Bounds
 from .printer_preview import (
+    LagHeatmap,
     PreviewCancelled,
     PreviewCell,
     PreviewFrame,
@@ -40,6 +41,55 @@ class _RenderedCell:
     direction: int
     x: float
     y: float
+
+
+@dataclass(frozen=True, slots=True)
+class _RenderedHeatBucket:
+    """Exact totals for one heat-map region at the current level of detail."""
+
+    workload: int
+    peak_tick_workload: int
+    average_tick_workload: float
+    total_events: int
+    generator_updates: int
+    rotator_updates: int
+    mover_updates: int
+    push_visits: int
+    spawns: int
+    deletes: int
+    moves: int
+    cause_workloads: tuple[int, int, int, int, int, int, int]
+    source_regions: int
+    dominant_hint: str = ""
+
+    @property
+    def heat_score(self) -> int:
+        return self.peak_tick_workload
+
+
+@dataclass(frozen=True, slots=True)
+class _LagHeatScale:
+    """Four inclusive upper limits dividing workload into five bands."""
+
+    upper_bounds: tuple[int, int, int, int]
+
+    def band(self, workload: int) -> int:
+        value = max(0, int(workload))
+        for index, upper in enumerate(self.upper_bounds):
+            if value <= upper:
+                return index
+        return 4
+
+    def range_text(self, band: int) -> str:
+        lower = 0 if band == 0 else self.upper_bounds[band - 1] + 1
+        if band == 4:
+            return f"{lower:,}+"
+        upper = self.upper_bounds[band]
+        if upper < lower:
+            return "none"
+        if lower == upper:
+            return f"{lower:,}"
+        return f"{lower:,}-{upper:,}"
 
 
 def _interpolate_cells(
@@ -144,6 +194,39 @@ class PrinterPreviewView(tk.Frame):
     PAN_SNAPSHOT_DELAY_MS = 90
     MIN_PLAY_ANIMATION_SECONDS = 0.004
     MAX_PLAY_BATCH_TICKS = 256
+    LAG_HEATMAP_SECONDS = 10.0
+    LAG_HEATMAP_TICKS = math.ceil(
+        LAG_HEATMAP_SECONDS * 1000.0 / BASE_TICK_MS
+    )
+    LAG_HEATMAP_MAX_BUCKETS = 12_000
+    MAX_RENDERED_HEAT_BUCKETS = 4_000
+    LAG_HEATMAP_TIMER_MS = 200
+    LAG_HEAT_COLORS = (
+        "#238A74",
+        "#72B84F",
+        "#F2CF4A",
+        "#F28E2B",
+        "#E64B50",
+    )
+    LAG_HEAT_LABELS = ("LOW", "LIGHT", "TYPICAL", "HIGH", "HOT")
+    LAG_COUNTER_FIELDS = (
+        ("generator_updates", "Generators"),
+        ("rotator_updates", "Rotators"),
+        ("mover_updates", "Movers"),
+        ("push_visits", "Push checks"),
+        ("spawns", "Spawns"),
+        ("deletes", "Deletes"),
+        ("moves", "Moves"),
+    )
+    LAG_CAUSE_NAMES = (
+        "generator",
+        "rotator",
+        "mover",
+        "push",
+        "spawn",
+        "delete",
+        "move",
+    )
 
     MAX_SPRITE_CACHE_ITEMS = 288
 
@@ -153,10 +236,12 @@ class PrinterPreviewView(tk.Frame):
         *,
         on_back: Callable[[], None],
         on_cancel: Callable[[], None] | None = None,
+        on_heatmap_stopped: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, background=self.BG)
         self.on_back = on_back
         self.on_cancel = on_cancel
+        self.on_heatmap_stopped = on_heatmap_stopped
         self.simulator: PrinterPreviewSimulator | None = None
         self.frame: PreviewFrame | None = None
         self._active = False
@@ -171,6 +256,7 @@ class PrinterPreviewView(tk.Frame):
         self._play_after_id: str | None = None
         self._play_deadline: float | None = None
         self._operation_playback_deadline: float | None = None
+        self._operation_kind: str | None = None
         self._animation_after_id: str | None = None
         self._render_after_id: str | None = None
         self._pan_refresh_after_id: str | None = None
@@ -189,6 +275,18 @@ class PrinterPreviewView(tk.Frame):
         self._last_overview_bucket_size: int | None = None
         self._speed_keys_down: set[str] = set()
         self._speed_chord_latched = False
+        self._heatmap_requested = False
+        self._heatmap_autostart = False
+        self._heatmap: LagHeatmap | None = None
+        self._heatmap_scores: dict[tuple[int, int], int] = {}
+        self._rendered_heatmap_scores: dict[tuple[int, int], int] = {}
+        self._rendered_heatmap_buckets: dict[
+            tuple[int, int], _RenderedHeatBucket
+        ] = {}
+        self._rendered_heatmap_bucket_size = 1
+        self._lag_heat_scale: _LagHeatScale | None = None
+        self._heatmap_deadline: float | None = None
+        self._heatmap_after_id: str | None = None
         self._oriented_sprites: dict[tuple[int, int], tk.PhotoImage] = {}
         self._scaled_sprites: OrderedDict[
             tuple[int, int, int], tk.PhotoImage
@@ -204,6 +302,7 @@ class PrinterPreviewView(tk.Frame):
         self.icon_status_var = tk.StringVar(
             value="Looking for the original CMMM icon pack..."
         )
+        self.heatmap_status_var = tk.StringVar(value="HEATMAP: OFF")
 
         self._build_layout()
         self._bind_events()
@@ -410,6 +509,15 @@ class PrinterPreviewView(tk.Frame):
             activeforeground="#FFFFFF",
         )
         self.speed_menu.pack(side="left", pady=10)
+
+        self.heatmap_button = self._button(
+            controls,
+            "HEATMAP: OFF",
+            self.toggle_lag_heatmap,
+            pady=7,
+        )
+        self.heatmap_button.pack(side="left", padx=(10, 4), pady=10)
+        self.heatmap_button.configure(state="disabled")
 
         view_controls = tk.Frame(controls, background=self.PANEL)
         view_controls.pack(side="right", padx=10, pady=10)
@@ -633,9 +741,11 @@ class PrinterPreviewView(tk.Frame):
         target = max(0, min(len(self.SPEEDS) - 1, index + (1 if step > 0 else -1)))
         self.speed_var.set(self.SPEEDS[target])
 
-    def activate(self) -> None:
+    def activate(self, *, start_heatmap: bool = False) -> None:
         self._active = True
         self._session += 1
+        self._clear_lag_heatmap(cancel_operation=False)
+        self._heatmap_autostart = bool(start_heatmap)
         if not self._oriented_sprites:
             self._load_exact_cmmm_sprites()
         self.after_idle(self.canvas.focus_set)
@@ -644,6 +754,9 @@ class PrinterPreviewView(tk.Frame):
         self._active = False
         self._playing = False
         self._play_deadline = None
+        self._clear_lag_heatmap(cancel_operation=True)
+        self.loading_progress.stop()
+        self.loading_progress.configure(mode="determinate")
         self._clear_speed_keys()
         self._session += 1
         self._cancel_scheduled()
@@ -654,6 +767,7 @@ class PrinterPreviewView(tk.Frame):
         self._operation_visible = None
         self._operation_overview_bucket_size = None
         self._operation_playback_deadline = None
+        self._operation_kind = None
         self._operation_thread = None
         self.simulator = None
         self.frame = None
@@ -665,6 +779,8 @@ class PrinterPreviewView(tk.Frame):
     def set_loading(self, progress: float, message: str) -> None:
         if not self._active:
             return
+        self.loading_progress.stop()
+        self.loading_progress.configure(mode="determinate")
         self.loading_title.configure(
             text="BUILDING PRINTER PREVIEW",
             foreground=self.TEXT,
@@ -683,6 +799,13 @@ class PrinterPreviewView(tk.Frame):
     def _show_terminal_message(self, title: str, message: str, color: str) -> None:
         if not self._active:
             return
+        was_heatmap = self._heatmap_requested or self._heatmap_autostart
+        if was_heatmap:
+            self._clear_lag_heatmap(cancel_operation=True)
+            if self.on_heatmap_stopped is not None:
+                self.on_heatmap_stopped()
+        self.loading_progress.stop()
+        self.loading_progress.configure(mode="determinate")
         self.loading_title.configure(text=title, foreground=color)
         self.loading_var.set(message)
         self.loading_progress["value"] = 0
@@ -696,6 +819,8 @@ class PrinterPreviewView(tk.Frame):
         self.simulator = simulator
         self.frame = None
         self._playing = False
+        self.loading_progress.stop()
+        self.loading_progress.configure(mode="determinate")
         self.loading_panel.place_forget()
         self._set_controls_enabled(True)
         self._update_play_button()
@@ -707,9 +832,143 @@ class PrinterPreviewView(tk.Frame):
         for button in (self.play_button, self.step_button, self.reset_button):
             button.configure(state=state)
         self.speed_menu.configure(state=state)
+        self.heatmap_button.configure(
+            state="normal" if self._heatmap_requested or enabled else "disabled"
+        )
+
+    def toggle_lag_heatmap(self) -> None:
+        if self._heatmap_requested:
+            self.stop_lag_heatmap()
+        else:
+            self.start_lag_heatmap()
+
+    def start_lag_heatmap(self) -> None:
+        if (
+            self.simulator is None
+            or not self._active
+            or self._operation_thread is not None
+            or self._animation_to_frame is not None
+        ):
+            return
+        self._playing = False
+        self._play_deadline = None
+        self._update_play_button()
+        self._cancel_play_timer()
+        self._clear_animation()
+        self._heatmap_requested = True
+        self._heatmap = None
+        self._heatmap_scores.clear()
+        self._heatmap_deadline = None
+        self._cancel_heatmap_timer()
+        self.heatmap_button.configure(text="STOP HEATMAP")
+        self.loading_title.configure(
+            text="ANALYZING PRINTER ACTIVITY",
+            foreground=self.YELLOW,
+        )
+        self.loading_var.set(
+            "Building a non-destructive activity estimate. "
+            "The heat map stays visible for 10 seconds."
+        )
+        self.loading_progress.configure(mode="indeterminate")
+        self.loading_progress.start(12)
+        self.loading_panel.place(relx=0.5, rely=0.5, anchor="center")
+        self._set_controls_enabled(False)
+        logical_period = max(
+            1,
+            int(getattr(self.simulator.plan, "logical_period", 1)),
+        )
+        sample_ticks = max(self.LAG_HEATMAP_TICKS, logical_period)
+        self._start_operation("heatmap", sample_ticks)
+
+    def stop_lag_heatmap(self) -> None:
+        was_requested = self._heatmap_requested
+        self._clear_lag_heatmap(cancel_operation=True)
+        if self.simulator is not None:
+            self.loading_progress.stop()
+            self.loading_progress.configure(mode="determinate")
+            self.loading_panel.place_forget()
+            self._set_controls_enabled(
+                self._operation_thread is None
+                or self._operation_kind != "heatmap"
+            )
+        self._render_frame()
+        self._update_stats()
+        if was_requested and self.on_heatmap_stopped is not None:
+            self.on_heatmap_stopped()
+
+    def _clear_lag_heatmap(self, *, cancel_operation: bool) -> None:
+        self._heatmap_autostart = False
+        self._heatmap_requested = False
+        self._heatmap = None
+        self._heatmap_scores.clear()
+        self._rendered_heatmap_scores.clear()
+        self._rendered_heatmap_buckets.clear()
+        self._rendered_heatmap_bucket_size = 1
+        self._lag_heat_scale = None
+        self._heatmap_deadline = None
+        self._cancel_heatmap_timer()
+        if hasattr(self, "canvas"):
+            self.canvas.delete("lag-heatmap-hover")
+        self.heatmap_status_var.set("HEATMAP: OFF")
+        if hasattr(self, "heatmap_button"):
+            self.heatmap_button.configure(text="HEATMAP: OFF")
+        if (
+            cancel_operation
+            and self._operation_kind == "heatmap"
+            and self._operation_cancel is not None
+        ):
+            self._operation_cancel.set()
+
+    def _cancel_heatmap_timer(self) -> None:
+        if self._heatmap_after_id is not None:
+            try:
+                self.after_cancel(self._heatmap_after_id)
+            except tk.TclError:
+                pass
+            self._heatmap_after_id = None
+
+    def _start_heatmap_expiry(self) -> None:
+        self._heatmap_deadline = (
+            time.monotonic() + self.LAG_HEATMAP_SECONDS
+        )
+        self._update_heatmap_countdown()
+
+    def _update_heatmap_countdown(self) -> None:
+        self._heatmap_after_id = None
+        if (
+            not self._active
+            or not self._heatmap_requested
+            or self._heatmap is None
+            or self._heatmap_deadline is None
+        ):
+            return
+        remaining = max(0.0, self._heatmap_deadline - time.monotonic())
+        if remaining <= 0.0:
+            self.stop_lag_heatmap()
+            return
+        seconds = max(1, math.ceil(remaining))
+        label = f"STOP HEATMAP  ·  {seconds}s"
+        self.heatmap_status_var.set(label)
+        self.heatmap_button.configure(text=label)
+        self._heatmap_after_id = self.after(
+            self.LAG_HEATMAP_TIMER_MS,
+            self._update_heatmap_countdown,
+        )
 
     def toggle_play(self) -> None:
-        if self.simulator is None or not self._active:
+        if (
+            self.simulator is None
+            or not self._active
+            or self._heatmap_requested
+        ):
+            return
+        if (
+            not self._playing
+            and (
+                self._operation_thread is not None
+                or self._animation_to_frame is not None
+            )
+        ):
             return
         self._playing = not self._playing
         self._play_deadline = time.monotonic() if self._playing else None
@@ -731,6 +990,7 @@ class PrinterPreviewView(tk.Frame):
     def step(self) -> None:
         if (
             self.simulator is None
+            or self._heatmap_requested
             or self._operation_thread is not None
             or self._animation_to_frame is not None
         ):
@@ -744,6 +1004,7 @@ class PrinterPreviewView(tk.Frame):
     def reset(self) -> None:
         if (
             self.simulator is None
+            or self._heatmap_requested
             or self._operation_thread is not None
             or self._animation_to_frame is not None
         ):
@@ -865,6 +1126,7 @@ class PrinterPreviewView(tk.Frame):
         self._operation_visible = visible
         self._operation_overview_bucket_size = overview_bucket_size
         self._operation_playback_deadline = playback_deadline
+        self._operation_kind = kind
         self._set_busy(True)
 
         def worker() -> None:
@@ -888,6 +1150,33 @@ class PrinterPreviewView(tk.Frame):
                     payload = simulator.snapshot(
                         visible,
                         overview_bucket_size=overview_bucket_size,
+                    )
+                elif kind == "heatmap":
+                    plan = simulator.plan
+                    sink_travel = max(
+                        0,
+                        int(getattr(plan, "sink_x", 0))
+                        - int(getattr(plan, "output_start_x", 0)),
+                    )
+                    sample_start_tick = (
+                        int(plan.first_complete_tick) + sink_travel
+                    )
+                    warmup_ticks = max(
+                        0,
+                        sample_start_tick - simulator.tick,
+                    )
+                    heatmap = simulator.analyze_lag(
+                        ticks,
+                        warmup_ticks=warmup_ticks,
+                        max_buckets=self.LAG_HEATMAP_MAX_BUCKETS,
+                        cancel_event=cancel_event,
+                    )
+                    payload = (
+                        heatmap,
+                        simulator.snapshot(
+                            visible,
+                            overview_bucket_size=overview_bucket_size,
+                        ),
                     )
                 else:
                     raise ValueError(f"Unknown preview operation: {kind}")
@@ -929,11 +1218,13 @@ class PrinterPreviewView(tk.Frame):
         operation_visible = self._operation_visible
         operation_overview_bucket_size = self._operation_overview_bucket_size
         operation_playback_deadline = self._operation_playback_deadline
+        operation_kind = self._operation_kind
         self._operation_thread = None
         self._operation_cancel = None
         self._operation_visible = None
         self._operation_overview_bucket_size = None
         self._operation_playback_deadline = None
+        self._operation_kind = None
         if matched.kind in {"step", "reset", "snapshot"}:
             assert isinstance(matched.payload, PreviewFrame)
             if matched.kind == "step" and self.frame is not None:
@@ -952,14 +1243,51 @@ class PrinterPreviewView(tk.Frame):
                     operation_visible,
                     operation_overview_bucket_size,
                 )
+        elif matched.kind == "heatmap":
+            heatmap, frame = matched.payload
+            assert isinstance(heatmap, LagHeatmap)
+            assert isinstance(frame, PreviewFrame)
+            self.loading_progress.stop()
+            self.loading_progress.configure(mode="determinate")
+            self.loading_panel.place_forget()
+            if self._heatmap_requested:
+                self._heatmap = heatmap
+                self._heatmap_scores = {
+                    (point.x, point.y): self._point_workload(point)
+                    for point in heatmap.points
+                }
+                self.frame = frame
+                self._set_controls_enabled(False)
+                self._start_heatmap_expiry()
+                self._render_frame()
+                self._update_stats()
+                self._after_frame_committed(
+                    operation_visible,
+                    operation_overview_bucket_size,
+                )
+            else:
+                self._set_controls_enabled(True)
         elif matched.kind == "error":
             self._set_busy(False)
             self._playing = False
             self._play_deadline = None
             self._update_play_button()
-            self.set_error(str(matched.payload))
+            if operation_kind == "heatmap":
+                self._show_terminal_message(
+                    "HEAT MAP COULD NOT FINISH",
+                    str(matched.payload),
+                    self.DANGER,
+                )
+            else:
+                self.set_error(str(matched.payload))
         else:
             self._set_busy(False)
+            if operation_kind == "heatmap":
+                self.loading_progress.stop()
+                self.loading_progress.configure(mode="determinate")
+                self.loading_panel.place_forget()
+                self._clear_lag_heatmap(cancel_operation=False)
+                self._set_controls_enabled(True)
 
     def _begin_animation(
         self,
@@ -1092,6 +1420,9 @@ class PrinterPreviewView(tk.Frame):
             != operation_overview_bucket_size
         ):
             self._request_snapshot()
+        elif self._heatmap_autostart:
+            self._heatmap_autostart = False
+            self.start_lag_heatmap()
         elif self._playing:
             self._schedule_play(0)
 
@@ -1115,8 +1446,9 @@ class PrinterPreviewView(tk.Frame):
     def _set_busy(self, busy: bool) -> None:
         if self.simulator is None:
             return
-        self.step_button.configure(state="disabled" if busy else "normal")
-        self.reset_button.configure(state="disabled" if busy else "normal")
+        state = "disabled" if busy or self._heatmap_requested else "normal"
+        self.step_button.configure(state=state)
+        self.reset_button.configure(state=state)
 
     def _cancel_scheduled(self) -> None:
         self._cancel_play_timer()
@@ -1124,6 +1456,7 @@ class PrinterPreviewView(tk.Frame):
             "_poll_after_id",
             "_render_after_id",
             "_pan_refresh_after_id",
+            "_heatmap_after_id",
         ):
             identifier = getattr(self, name)
             if identifier is not None:
@@ -1312,6 +1645,7 @@ class PrinterPreviewView(tk.Frame):
     def _render_frame(self) -> None:
         if not self.winfo_exists():
             return
+        self.canvas.delete("lag-heatmap-hover")
         self.canvas.delete("world")
         self._draw_grid()
         simulator = self.simulator
@@ -1351,6 +1685,14 @@ class PrinterPreviewView(tk.Frame):
             rendered_cells = ()
             overview_frame = None
 
+        if self._heatmap_requested and self._heatmap is not None:
+            self._draw_lag_heatmap()
+        else:
+            self._rendered_heatmap_scores.clear()
+            self._rendered_heatmap_buckets.clear()
+            self._rendered_heatmap_bucket_size = 1
+            self._lag_heat_scale = None
+
         if self._lod_hidden:
             overview_buckets = (
                 overview_frame.overview_buckets
@@ -1389,7 +1731,374 @@ class PrinterPreviewView(tk.Frame):
             # zooming back in. Keep the overview visible during that handoff.
             self._draw_overview_buckets(overview_frame.overview_buckets)
         self.canvas.tag_lower("grid")
+        if self.canvas.find_withtag("lag-heatmap-fill"):
+            if self.canvas.find_withtag("grid"):
+                self.canvas.tag_raise("lag-heatmap-fill", "grid")
+            if self._lod_hidden and self.canvas.find_withtag("overview-cell"):
+                self.canvas.tag_raise("lag-heatmap-fill", "overview-cell")
+            elif self.canvas.find_withtag("cell-sprite"):
+                self.canvas.tag_raise("cell-sprite", "lag-heatmap-fill")
+        self.canvas.tag_raise("lag-heatmap-outline")
         self.canvas.tag_raise("guide")
+        self.canvas.tag_raise("lag-heatmap-legend")
+
+    @staticmethod
+    def _point_workload(point: object) -> int:
+        """Read weighted workload while remaining compatible with old profiles."""
+
+        raw = getattr(point, "workload", getattr(point, "activity", 0))
+        try:
+            return max(0, int(round(float(raw))))
+        except (TypeError, ValueError, OverflowError):
+            return max(0, int(getattr(point, "activity", 0)))
+
+    def _point_peak_workload(self, point: object) -> int:
+        raw = getattr(point, "peak_tick_workload", None)
+        if raw is None:
+            return self._point_workload(point)
+        try:
+            return max(0, int(round(float(raw))))
+        except (TypeError, ValueError, OverflowError):
+            return self._point_workload(point)
+
+    def _point_average_workload(self, point: object) -> float:
+        raw = getattr(point, "average_tick_workload", None)
+        if raw is None:
+            ticks = max(1, int(getattr(self._heatmap, "ticks", 1)))
+            return self._point_workload(point) / ticks
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError, OverflowError):
+            ticks = max(1, int(getattr(self._heatmap, "ticks", 1)))
+            return self._point_workload(point) / ticks
+
+    @staticmethod
+    def _percentile(values: tuple[int, ...], fraction: float) -> float:
+        if not values:
+            return 0.0
+        position = (len(values) - 1) * max(0.0, min(1.0, fraction))
+        lower = math.floor(position)
+        upper = math.ceil(position)
+        if lower == upper:
+            return float(values[lower])
+        weight = position - lower
+        return values[lower] * (1.0 - weight) + values[upper] * weight
+
+    @classmethod
+    def _build_lag_heat_scale(cls, workloads: list[int]) -> _LagHeatScale:
+        """Build a robust scale whose middle band represents normal activity.
+
+        The previous scale clamped at the 95th percentile, which made a flat
+        machine look uniformly red.  Median absolute deviation keeps isolated
+        outliers useful without allowing them to wash out the rest of the map.
+        """
+
+        ordered = tuple(sorted(max(0, int(value)) for value in workloads))
+        if not ordered:
+            return _LagHeatScale((0, 0, 0, 0))
+        if ordered[0] == ordered[-1]:
+            typical = ordered[0]
+            padding = max(1, math.ceil(max(1, typical) * 0.25))
+            return _LagHeatScale(
+                (
+                    max(0, typical - padding * 2),
+                    max(0, typical - padding),
+                    typical,
+                    typical + padding * 2,
+                )
+            )
+
+        median = cls._percentile(ordered, 0.5)
+        deviations = tuple(sorted(round(abs(value - median)) for value in ordered))
+        mad = cls._percentile(deviations, 0.5)
+        q25 = cls._percentile(ordered, 0.25)
+        q75 = cls._percentile(ordered, 0.75)
+        q90 = cls._percentile(ordered, 0.90)
+        spread = max(
+            1.0,
+            1.4826 * mad,
+            (q75 - q25) / 1.349,
+            median * 0.20,
+        )
+        raw_bounds = (
+            math.floor(max(0.0, median - 1.5 * spread)),
+            math.floor(max(0.0, median - 0.35 * spread)),
+            math.ceil(median + 0.5 * spread),
+            math.ceil(max(q90, median + 1.5 * spread)),
+        )
+        # Zero-width bands are valid near zero.  Keeping bounds non-decreasing
+        # makes the legend honest instead of inventing workloads that cannot
+        # occur merely to force all five colours to appear.
+        normalized: list[int] = []
+        for bound in raw_bounds:
+            normalized.append(max(normalized[-1] if normalized else 0, int(bound)))
+        return _LagHeatScale(tuple(normalized))  # type: ignore[arg-type]
+
+    @classmethod
+    def _dominant_cause(cls, bucket: _RenderedHeatBucket) -> str:
+        if any(bucket.cause_workloads):
+            index = max(
+                range(len(bucket.cause_workloads)),
+                key=bucket.cause_workloads.__getitem__,
+            )
+            return cls.LAG_COUNTER_FIELDS[index][1]
+        if bucket.dominant_hint:
+            aliases = {
+                "generator_updates": "Generators",
+                "generator": "Generators",
+                "rotator_updates": "Rotators",
+                "rotator": "Rotators",
+                "mover_updates": "Movers",
+                "mover": "Movers",
+                "push_visits": "Push checks",
+                "push": "Push checks",
+                "spawns": "Spawns",
+                "spawn": "Spawns",
+                "deletes": "Deletes",
+                "delete": "Deletes",
+                "moves": "Moves",
+                "move": "Moves",
+            }
+            key = bucket.dominant_hint.strip().lower().replace(" ", "_")
+            return aliases.get(key, bucket.dominant_hint.replace("_", " ").title())
+        counters = tuple(
+            (int(getattr(bucket, field)), label)
+            for field, label in cls.LAG_COUNTER_FIELDS
+        )
+        amount, label = max(counters, default=(0, "No recorded cause"))
+        return label if amount > 0 else "No recorded cause"
+
+    def _aggregate_lag_heatmap(
+        self,
+        size: int,
+    ) -> dict[tuple[int, int], _RenderedHeatBucket]:
+        """Aggregate all profile points before viewport culling.
+
+        Aggregating first prevents a region on a viewport edge from changing
+        workload simply because half of its source points are just off-screen.
+        """
+
+        heatmap = self._heatmap
+        if heatmap is None:
+            return {}
+        size = max(max(1, heatmap.bucket_size), int(size))
+        totals: dict[tuple[int, int], list[int]] = {}
+        peak_totals: dict[tuple[int, int], int] = {}
+        average_totals: dict[tuple[int, int], float] = {}
+        weighted_totals: dict[tuple[int, int], list[int]] = {}
+        hint_votes: dict[tuple[int, int], dict[str, int]] = {}
+        for point in heatmap.points:
+            key = (
+                math.floor(point.x / size) * size,
+                math.floor(point.y / size) * size,
+            )
+            values = totals.setdefault(key, [0] * 10)
+            workload = self._point_workload(point)
+            values[0] += workload
+            peak_totals[key] = (
+                peak_totals.get(key, 0) + self._point_peak_workload(point)
+            )
+            average_totals[key] = (
+                average_totals.get(key, 0.0)
+                + self._point_average_workload(point)
+            )
+            point_events = getattr(point, "total_events", None)
+            if point_events is None:
+                point_events = sum(
+                    int(getattr(point, field, 0))
+                    for field, _label in self.LAG_COUNTER_FIELDS
+                )
+            values[1] += int(point_events)
+            for index, (field, _label) in enumerate(
+                self.LAG_COUNTER_FIELDS,
+                start=2,
+            ):
+                values[index] += int(getattr(point, field, 0))
+            values[9] += 1
+            weighted = weighted_totals.setdefault(key, [0] * 7)
+            breakdown = dict(getattr(point, "workload_breakdown", ()) or ())
+            for index, cause in enumerate(self.LAG_CAUSE_NAMES):
+                weighted[index] += int(breakdown.get(cause, 0))
+            hint = str(getattr(point, "dominant_cause", "") or "").strip()
+            if hint:
+                votes = hint_votes.setdefault(key, {})
+                votes[hint] = votes.get(hint, 0) + max(1, workload)
+
+        result: dict[tuple[int, int], _RenderedHeatBucket] = {}
+        for key, values in totals.items():
+            votes = hint_votes.get(key, {})
+            dominant_hint = (
+                max(votes.items(), key=lambda item: (item[1], item[0]))[0]
+                if votes
+                else ""
+            )
+            result[key] = _RenderedHeatBucket(
+                workload=values[0],
+                peak_tick_workload=peak_totals[key],
+                average_tick_workload=average_totals[key],
+                total_events=values[1],
+                generator_updates=values[2],
+                rotator_updates=values[3],
+                mover_updates=values[4],
+                push_visits=values[5],
+                spawns=values[6],
+                deletes=values[7],
+                moves=values[8],
+                cause_workloads=tuple(weighted_totals[key]),  # type: ignore[arg-type]
+                source_regions=values[9],
+                dominant_hint=dominant_hint,
+            )
+        return result
+
+    @staticmethod
+    def _visible_heat_buckets(
+        buckets: dict[tuple[int, int], _RenderedHeatBucket],
+        visible: Bounds,
+        size: int,
+    ) -> dict[tuple[int, int], _RenderedHeatBucket]:
+        return {
+            (x, y): bucket
+            for (x, y), bucket in buckets.items()
+            if not (
+                x + size <= visible.min_x
+                or x > visible.max_x
+                or y + size <= visible.min_y
+                or y > visible.max_y
+            )
+        }
+
+    def _draw_lag_heatmap(self) -> None:
+        # This method is also called directly by zoom/pan refreshes.  Remove
+        # only its own transient items so repeated draws stay bounded.
+        self.canvas.delete("lag-heatmap")
+        self.canvas.delete("lag-heatmap-hover")
+        heatmap = self._heatmap
+        if heatmap is None or not heatmap.points:
+            self._rendered_heatmap_scores.clear()
+            self._rendered_heatmap_buckets.clear()
+            self._rendered_heatmap_bucket_size = 1
+            self._lag_heat_scale = None
+            return
+        visible = self._last_visible or self._visible_bounds()
+        base_size = max(1, heatmap.bucket_size)
+        render_size = base_size
+        if self._lod_hidden and self._last_overview_bucket_size is not None:
+            render_size = max(render_size, self._last_overview_bucket_size)
+        render_size = math.ceil(render_size / base_size) * base_size
+        all_buckets = self._aggregate_lag_heatmap(render_size)
+        buckets = self._visible_heat_buckets(all_buckets, visible, render_size)
+        while len(all_buckets) > self.MAX_RENDERED_HEAT_BUCKETS:
+            growth = max(
+                2,
+                math.ceil(
+                    math.sqrt(
+                        len(all_buckets) / self.MAX_RENDERED_HEAT_BUCKETS
+                    )
+                ),
+            )
+            render_size = math.ceil(
+                (render_size * growth) / base_size
+            ) * base_size
+            all_buckets = self._aggregate_lag_heatmap(render_size)
+            buckets = self._visible_heat_buckets(all_buckets, visible, render_size)
+
+        # Normalize against the entire printer at this LOD, not the viewport.
+        # A region therefore keeps its colour while the camera pans.
+        scale = self._build_lag_heat_scale(
+            [bucket.heat_score for bucket in all_buckets.values()]
+        )
+        self._lag_heat_scale = scale
+        self._rendered_heatmap_buckets = buckets
+        self._rendered_heatmap_scores = {
+            key: bucket.heat_score for key, bucket in buckets.items()
+        }
+        self._rendered_heatmap_bucket_size = render_size
+        outline_width = 2 if self._scale * render_size >= 8.0 else 1
+        for (x, y), bucket in sorted(
+            buckets.items(),
+            key=lambda item: (item[0][1], item[0][0]),
+        ):
+            band = scale.band(bucket.heat_score)
+            color = self.LAG_HEAT_COLORS[band]
+            x1, y1 = self._world_to_screen(x, y)
+            x2, y2 = self._world_to_screen(
+                x + render_size,
+                y + render_size,
+            )
+            left, right = sorted((x1, x2))
+            top, bottom = sorted((y1, y2))
+            # The tint is below CMMM sprites.  A separate outline is raised
+            # above them later, so icons stay fully readable at every zoom.
+            self.canvas.create_rectangle(
+                left,
+                top,
+                right,
+                bottom,
+                fill=color,
+                outline="",
+                tags=("world", "lag-heatmap", "lag-heatmap-fill"),
+            )
+            self.canvas.create_rectangle(
+                left,
+                top,
+                right,
+                bottom,
+                fill="",
+                outline=color,
+                width=outline_width,
+                tags=("world", "lag-heatmap", "lag-heatmap-outline"),
+            )
+        self._draw_lag_heatmap_legend(scale)
+
+    def _draw_lag_heatmap_legend(self, scale: _LagHeatScale) -> None:
+        approximate = bool(getattr(self._heatmap, "approximate", False))
+        title = (
+            "APPROXIMATE  -  PEAK WORK / TICK  -  FULL PRINTER SCALE"
+            if approximate
+            else "PREDICTED PEAK WORK / TICK  -  FULL PRINTER SCALE"
+        )
+        self.canvas.create_rectangle(
+            14,
+            12,
+            624,
+            72,
+            fill="#121820",
+            outline="#394656",
+            width=1,
+            tags=("world", "lag-heatmap", "lag-heatmap-legend"),
+        )
+        self.canvas.create_text(
+            26,
+            24,
+            anchor="w",
+            text=title,
+            fill=self.YELLOW if approximate else self.TEXT,
+            font=("Segoe UI Semibold", 9),
+            tags=("world", "lag-heatmap", "lag-heatmap-legend"),
+        )
+        x = 26
+        for band, (color, label) in enumerate(
+            zip(self.LAG_HEAT_COLORS, self.LAG_HEAT_LABELS, strict=True)
+        ):
+            self.canvas.create_rectangle(
+                x,
+                43,
+                x + 13,
+                58,
+                fill=color,
+                outline="",
+                tags=("world", "lag-heatmap", "lag-heatmap-legend"),
+            )
+            self.canvas.create_text(
+                x + 18,
+                50,
+                anchor="w",
+                text=f"{label}  {scale.range_text(band)}",
+                fill=self.MUTED,
+                font=("Segoe UI", 8),
+                tags=("world", "lag-heatmap", "lag-heatmap-legend"),
+            )
+            x += 118
 
     def _bucket_rendered_cells(
         self,
@@ -1517,6 +2226,37 @@ class PrinterPreviewView(tk.Frame):
         simulator = self.simulator
         if frame is None or simulator is None:
             return
+        if self._heatmap_requested and self._heatmap is not None:
+            heatmap = self._heatmap
+            sample_kind = (
+                "Quick structural estimate"
+                if getattr(heatmap, "approximate", False)
+                else "Simulated sample"
+            )
+            self.tick_var.set(
+                f"{sample_kind}: ticks "
+                f"{frame.tick + getattr(heatmap, 'warmup_ticks', 0) + 1:,}-"
+                f"{frame.tick + getattr(heatmap, 'warmup_ticks', 0) + heatmap.ticks:,}"
+            )
+            self.progress_var.set(
+                "Predicted work per tick - not measured FPS"
+            )
+            region_word = "cells" if heatmap.bucket_size == 1 else "regions"
+            hottest_region = max(
+                (
+                    self._point_peak_workload(point)
+                    for point in heatmap.points
+                ),
+                default=0,
+            )
+            self.stats_var.set(
+                f"{heatmap.workload:,} predicted work units   •   "
+                f"average {heatmap.average_tick_workload:,.1f}/tick   •   "
+                f"hottest region {hottest_region:,}/tick   •   "
+                f"{len(heatmap.points):,} active {region_word}   •   "
+                f"Zoom {self._scale:.2f}px/cell"
+            )
+            return
         self.tick_var.set(
             f"Tick {frame.tick:,} / {simulator.plan.first_complete_tick:,}"
         )
@@ -1531,7 +2271,101 @@ class PrinterPreviewView(tk.Frame):
             f"Zoom {self._scale:.2f}px/cell"
         )
 
+    def _draw_heatmap_hover(
+        self,
+        screen_x: int,
+        screen_y: int,
+        bucket: _RenderedHeatBucket,
+        size: int,
+    ) -> None:
+        scale = self._lag_heat_scale
+        if scale is None:
+            return
+        band = scale.band(bucket.heat_score)
+        label = self.LAG_HEAT_LABELS[band]
+        color = self.LAG_HEAT_COLORS[band]
+        dominant = self._dominant_cause(bucket)
+        region = "1 cell" if size == 1 else f"{size}x{size} region"
+        summary = (
+            f"{label}  |  Peak/tick {bucket.peak_tick_workload:,}  |  "
+            f"Average/tick {bucket.average_tick_workload:,.1f}  |  "
+            f"Dominant: {dominant}  |  {region}"
+        )
+        breakdown = (
+            f"Generators {bucket.generator_updates:,}    "
+            f"Rotators {bucket.rotator_updates:,}    "
+            f"Movers {bucket.mover_updates:,}    "
+            f"Push checks {bucket.push_visits:,}\n"
+            f"Spawns {bucket.spawns:,}    Deletes {bucket.deletes:,}    "
+            f"Moves {bucket.moves:,}    Raw events {bucket.total_events:,}    "
+            f"Total work {bucket.workload:,}"
+        )
+        width = 500
+        height = 78
+        x = screen_x + 16
+        y = screen_y + 16
+        canvas_width = max(1, self.canvas.winfo_width())
+        canvas_height = max(1, self.canvas.winfo_height())
+        if x + width > canvas_width - 8:
+            x = max(8, screen_x - width - 16)
+        if y + height > canvas_height - 8:
+            y = max(8, screen_y - height - 16)
+        self.canvas.create_rectangle(
+            x,
+            y,
+            x + width,
+            y + height,
+            fill="#121820",
+            outline=color,
+            width=2,
+            tags=("lag-heatmap-hover",),
+        )
+        self.canvas.create_text(
+            x + 10,
+            y + 9,
+            anchor="nw",
+            text=summary,
+            fill=self.TEXT,
+            font=("Segoe UI Semibold", 9),
+            tags=("lag-heatmap-hover",),
+        )
+        self.canvas.create_text(
+            x + 10,
+            y + 33,
+            anchor="nw",
+            text=breakdown,
+            fill=self.MUTED,
+            font=("Consolas", 8),
+            tags=("lag-heatmap-hover",),
+        )
+        self.canvas.tag_raise("lag-heatmap-hover")
+
     def _on_motion(self, event: tk.Event) -> None:
+        self.canvas.delete("lag-heatmap-hover")
         world_x = math.floor((event.x - self._offset_x) / self._scale)
         world_y = math.floor((self._offset_y - event.y) / self._scale)
-        self.cursor_var.set(f"Cell {world_x:,}, {world_y:,}")
+        heatmap = self._heatmap
+        if self._heatmap_requested and heatmap is not None:
+            size = max(1, self._rendered_heatmap_bucket_size)
+            bucket = (
+                math.floor(world_x / size) * size,
+                math.floor(world_y / size) * size,
+            )
+            rendered = self._rendered_heatmap_buckets.get(bucket)
+            workload = rendered.workload if rendered is not None else 0
+            region = "" if size == 1 else f"  |  {size}x{size} region"
+            if rendered is not None:
+                dominant = self._dominant_cause(rendered)
+                self.cursor_var.set(
+                    f"Cell {world_x:,}, {world_y:,}{region}  |  "
+                    f"peak {rendered.peak_tick_workload:,}/tick  |  "
+                    f"avg {rendered.average_tick_workload:,.1f}/tick  |  "
+                    f"total {workload:,}  |  {dominant}"
+                )
+                self._draw_heatmap_hover(event.x, event.y, rendered, size)
+            else:
+                self.cursor_var.set(
+                    f"Cell {world_x:,}, {world_y:,}{region}  |  no workload"
+                )
+        else:
+            self.cursor_var.set(f"Cell {world_x:,}, {world_y:,}")

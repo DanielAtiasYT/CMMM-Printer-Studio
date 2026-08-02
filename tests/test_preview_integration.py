@@ -17,6 +17,9 @@ from cmmm_printer_studio.preview_view import (
     _interpolate_cells,
 )
 from cmmm_printer_studio.printer_preview import (
+    LagHeatPoint,
+    LagHeatmap,
+    PreviewCancelled,
     PreviewCell,
     PreviewFrame,
     PreviewOverviewBucket,
@@ -50,7 +53,12 @@ class _RecordingSimulator:
     """Small thread-safe simulator double for view scheduling tests."""
 
     def __init__(self, *, complete_tick: int = 3) -> None:
-        self.plan = SimpleNamespace(first_complete_tick=complete_tick)
+        self.plan = SimpleNamespace(
+            first_complete_tick=complete_tick,
+            logical_period=1,
+            output_start_x=24,
+            sink_x=24,
+        )
         self.initial_machine_bounds = Bounds(0, 0, 9, 7)
         self.output_bounds = Bounds(20, 1, 24, 4)
         self.drawing_output_bounds = Bounds(20, 1, 22, 4)
@@ -60,6 +68,7 @@ class _RecordingSimulator:
         self.step_bounds: list[Bounds | None] = []
         self.snapshot_bucket_sizes: list[int | None] = []
         self.step_bucket_sizes: list[int | None] = []
+        self.lag_calls: list[tuple[int, int, int]] = []
         self._lock = threading.Lock()
 
     def _frame(
@@ -148,6 +157,42 @@ class _RecordingSimulator:
             self.tick = 0
             return self._frame(visible, overview_bucket_size)
 
+    def analyze_lag(
+        self,
+        ticks: int,
+        *,
+        warmup_ticks: int = 0,
+        max_buckets: int = 8_000,
+        cancel_event: threading.Event | None = None,
+        progress=None,
+    ) -> LagHeatmap:
+        if cancel_event is not None and cancel_event.is_set():
+            raise AssertionError("cancelled analysis should not run")
+        self.lag_calls.append((ticks, warmup_ticks, max_buckets))
+        points = (
+            LagHeatPoint(
+                0, 0, 4, generator_updates=4,
+                peak_tick_workload=4, sample_ticks=ticks,
+            ),
+            LagHeatPoint(
+                1, 0, 44, mover_updates=4, push_visits=8,
+                peak_tick_workload=20, sample_ticks=ticks,
+            ),
+            LagHeatPoint(
+                2, 1, 150, rotator_updates=10, moves=20,
+                peak_tick_workload=60, sample_ticks=ticks,
+            ),
+        )
+        return LagHeatmap(
+            ticks=ticks,
+            bucket_size=1,
+            points=points,
+            total_activity=198,
+            peak_activity=150,
+            reference_activity=150,
+            warmup_ticks=warmup_ticks,
+        )
+
 
 class _BlockingSimulator(_RecordingSimulator):
     def __init__(self) -> None:
@@ -170,6 +215,54 @@ class _BlockingSimulator(_RecordingSimulator):
             visible=visible,
             overview_bucket_size=overview_bucket_size,
             cancel_event=None,
+        )
+
+
+class _BlockingLagSimulator(_RecordingSimulator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lag_started = threading.Event()
+
+    def analyze_lag(
+        self,
+        ticks: int,
+        *,
+        warmup_ticks: int = 0,
+        max_buckets: int = 8_000,
+        cancel_event: threading.Event | None = None,
+        progress=None,
+    ) -> LagHeatmap:
+        self.lag_started.set()
+        while cancel_event is None or not cancel_event.wait(0.004):
+            pass
+        raise PreviewCancelled("lag analysis cancelled")
+
+
+class _CompletingLagSimulator(_RecordingSimulator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lag_started = threading.Event()
+        self.lag_release = threading.Event()
+
+    def analyze_lag(
+        self,
+        ticks: int,
+        *,
+        warmup_ticks: int = 0,
+        max_buckets: int = 8_000,
+        cancel_event: threading.Event | None = None,
+        progress=None,
+    ) -> LagHeatmap:
+        self.lag_started.set()
+        self.lag_release.wait(timeout=2.0)
+        if cancel_event is not None and cancel_event.is_set():
+            raise PreviewCancelled("lag analysis cancelled")
+        return super().analyze_lag(
+            ticks,
+            warmup_ticks=warmup_ticks,
+            max_buckets=max_buckets,
+            cancel_event=cancel_event,
+            progress=progress,
         )
 
 
@@ -325,6 +418,7 @@ class PrinterPreviewIntegrationTests(PreviewTkTestCase):
             "PLAY  [SPACE]",
             "STEP  [RIGHT]",
             "RESET  [R]",
+            "HEATMAP: OFF",
             "FIT MACHINE  [F]",
             "FOCUS OUTPUT  [O]",
             "+",
@@ -347,6 +441,80 @@ class PrinterPreviewIntegrationTests(PreviewTkTestCase):
         self.assertFalse(app.preview_view.winfo_ismapped())
         self.assertFalse(app.preview_view.back_button.winfo_ismapped())
         self.assertNotEqual(str(self.root.cget("menu")), "")
+
+    def test_sidebar_heatmap_opens_temporary_non_destructive_preview(
+        self,
+    ) -> None:
+        app, simulator = self.prepared_app({(0, 0), (3, 0), (1, 2)})
+        self.root.geometry("1080x680")
+        self.root.deiconify()
+        self.root.update()
+        editor_state = self._editor_state(app)
+        self.assertEqual(str(app.heatmap_button["state"]), "normal")
+        self.assertTrue(app.heatmap_button.winfo_ismapped())
+
+        with patch.object(
+            PrinterPreviewSimulator,
+            "from_plan",
+            return_value=simulator,
+        ):
+            app.heatmap_button.invoke()
+            self.pump_until(
+                lambda: (
+                    app.preview_view is not None
+                    and app.preview_view._heatmap is not None
+                ),
+                message="sidebar heatmap did not finish",
+            )
+
+        assert app.preview_view is not None
+        view = app.preview_view
+        self.assertEqual(app.active_view, "preview")
+        self.assertTrue(app._preview_start_heatmap)
+        self.assertTrue(view._heatmap_requested)
+        self.assertEqual(simulator.tick, 0)
+        self.assertIn("STOP HEATMAP", str(view.heatmap_button["text"]))
+        self.assertTrue(view.canvas.find_withtag("lag-heatmap"))
+        self.assertTrue(view.canvas.find_withtag("lag-heatmap-legend"))
+
+        view.heatmap_button.invoke()
+        self.root.update()
+        self.assertFalse(view._heatmap_requested)
+        self.assertIsNone(view._heatmap)
+        self.assertEqual(str(view.heatmap_button["text"]), "HEATMAP: OFF")
+        self.assertFalse(view.canvas.find_withtag("lag-heatmap"))
+        self.assertEqual(app.active_view, "preview")
+        self.assertFalse(app._preview_start_heatmap)
+        self.assertIn("Printer Preview", self.root.title())
+
+        view.back_button.invoke()
+        self.root.update()
+        self.assertEqual(app.active_view, "editor")
+        self.assertEqual(self._editor_state(app), editor_state)
+
+    def test_sidebar_heatmap_build_failure_returns_to_normal_preview_title(
+        self,
+    ) -> None:
+        app, _simulator = self.prepared_app({(0, 0), (1, 0)})
+        self.root.deiconify()
+        self.root.update()
+
+        with patch.object(
+            PrinterPreviewSimulator,
+            "from_plan",
+            side_effect=RuntimeError("preview fixture failed"),
+        ):
+            app.heatmap_button.invoke()
+            self.pump_until(
+                lambda: app._preview_thread is None,
+                message="failed heatmap preview did not finish polling",
+            )
+
+        assert app.preview_view is not None
+        self.assertEqual(app.active_view, "preview")
+        self.assertFalse(app._preview_start_heatmap)
+        self.assertIn("Printer Preview", self.root.title())
+        self.assertEqual(str(app.preview_view.heatmap_button["state"]), "disabled")
 
     def test_escape_restores_active_paste_and_all_editor_state(self) -> None:
         app, simulator = self.prepared_app({(0, 0), (2, 1), (9, 7)})
@@ -578,6 +746,341 @@ class PrinterPreviewViewTests(PreviewTkTestCase):
         )
         self.assertAlmostEqual(world_before[0], world_after[0])
         self.assertAlmostEqual(world_before[1], world_after[1])
+
+    def test_lag_heatmap_is_off_by_default_and_stops_immediately(self) -> None:
+        view = self.make_view()
+        self.assertEqual(str(view.heatmap_button["state"]), "disabled")
+        simulator = _RecordingSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+
+        self.assertFalse(view._heatmap_requested)
+        self.assertIsNone(view._heatmap)
+        self.assertEqual(str(view.heatmap_button["text"]), "HEATMAP: OFF")
+        self.assertFalse(view.canvas.find_withtag("lag-heatmap"))
+
+        view.start_lag_heatmap()
+        self.wait_idle(view)
+        self.assertTrue(view._heatmap_requested)
+        self.assertIsNotNone(view._heatmap)
+        self.assertEqual(
+            simulator.lag_calls,
+            [(view.LAG_HEATMAP_TICKS, 3, view.LAG_HEATMAP_MAX_BUCKETS)],
+        )
+        self.assertTrue(view.canvas.find_withtag("lag-heatmap"))
+        self.assertTrue(view.canvas.find_withtag("lag-heatmap-legend"))
+        self.assertIn("STOP HEATMAP", str(view.heatmap_button["text"]))
+
+        view.stop_lag_heatmap()
+        self.assertFalse(view._heatmap_requested)
+        self.assertIsNone(view._heatmap)
+        self.assertIsNone(view._heatmap_after_id)
+        self.assertFalse(view.canvas.find_withtag("lag-heatmap"))
+        self.assertEqual(str(view.heatmap_button["text"]), "HEATMAP: OFF")
+
+    def test_lag_heatmap_uses_84_ticks_and_analyzing_controls_fit(self) -> None:
+        view = self.make_view()
+        simulator = _BlockingLagSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+
+        self.assertEqual(view.LAG_HEATMAP_TICKS, 84)
+        view.start_lag_heatmap()
+        self.assertTrue(simulator.lag_started.wait(timeout=1.0))
+        self.root.update()
+        self.assertEqual(str(view.heatmap_button["text"]), "STOP HEATMAP")
+        plus = next(
+            widget
+            for widget in descendants(view)
+            if isinstance(widget, tk.Button) and str(widget["text"]) == "+"
+        )
+        x, _y, width, _height = relative_box(plus, self.root)
+        self.assertGreaterEqual(width, plus.winfo_reqwidth())
+        self.assertLessEqual(x + width, self.root.winfo_width())
+
+        view.stop_lag_heatmap()
+        self.wait_idle(view)
+
+    def test_heatmap_refreshes_machine_cells_after_pan_during_analysis(
+        self,
+    ) -> None:
+        view = self.make_view()
+        simulator = _CompletingLagSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+        original_visible = view._last_visible
+
+        view.start_lag_heatmap()
+        self.assertTrue(simulator.lag_started.wait(timeout=1.0))
+        view.pan_view(1.0, 0.0, pixels=180.0)
+        view.finish_pan()
+        moved_visible = view._last_visible
+        self.assertNotEqual(moved_visible, original_visible)
+
+        simulator.lag_release.set()
+        self.wait_idle(view)
+        self.assertEqual(simulator.snapshot_bounds[-1], moved_visible)
+        self.assertTrue(view._heatmap_requested)
+
+    def test_lag_heatmap_auto_clears_and_survives_overview_zoom(self) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+        view.LAG_HEATMAP_SECONDS = 0.08
+
+        view.start_lag_heatmap()
+        self.wait_idle(view)
+        view._scale = 0.1
+        view._simulation_visible_bounds()
+        view._render_frame()
+        self.assertTrue(view._lod_hidden)
+        self.assertTrue(view.canvas.find_withtag("lag-heatmap"))
+        overview = view.canvas.find_withtag("overview-cell")
+        fills = view.canvas.find_withtag("lag-heatmap-fill")
+        self.assertTrue(overview)
+        self.assertTrue(fills)
+        stacking = list(view.canvas.find_all())
+        self.assertLess(stacking.index(overview[0]), stacking.index(fills[0]))
+
+        self.pump_until(
+            lambda: not view._heatmap_requested,
+            timeout=1.0,
+            message="heatmap did not auto-clear",
+        )
+        self.assertIsNone(view._heatmap)
+        self.assertFalse(view.canvas.find_withtag("lag-heatmap"))
+        self.assertEqual(str(view.heatmap_button["text"]), "HEATMAP: OFF")
+
+    def test_lag_heatmap_stop_cancels_an_inflight_analysis(self) -> None:
+        view = self.make_view()
+        simulator = _BlockingLagSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+
+        view.start_lag_heatmap()
+        self.assertTrue(simulator.lag_started.wait(timeout=1.0))
+        self.assertEqual(view._operation_kind, "heatmap")
+        view.stop_lag_heatmap()
+        self.assertFalse(view._heatmap_requested)
+        self.assertIsNotNone(view._operation_cancel)
+        self.assertTrue(view._operation_cancel.is_set())
+        self.assertEqual(str(view.play_button["state"]), "disabled")
+
+        self.wait_idle(view)
+        self.assertIsNone(view._operation_thread)
+        self.assertEqual(str(view.play_button["state"]), "normal")
+        self.assertEqual(str(view.heatmap_button["text"]), "HEATMAP: OFF")
+        self.assertFalse(view.canvas.find_withtag("lag-heatmap"))
+
+    def test_heatmap_scale_keeps_uniform_workload_typical(self) -> None:
+        view = self.make_view()
+        scale = view._build_lag_heat_scale([20] * 12)
+
+        self.assertEqual(scale.band(20), 2)
+        self.assertEqual(
+            view.LAG_HEAT_LABELS[scale.band(20)],
+            "TYPICAL",
+        )
+        self.assertNotEqual(
+            view.LAG_HEAT_COLORS[scale.band(20)],
+            view.LAG_HEAT_COLORS[-1],
+        )
+        self.assertEqual(scale.range_text(2), "16-20")
+
+    def test_heatmap_keeps_icons_clear_and_explains_hovered_workload(
+        self,
+    ) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+
+        mover = tk.PhotoImage(master=view, width=16, height=16)
+        mover.put("#54d8ff", to=(0, 0, 16, 16))
+        view._oriented_sprites[(3, 0)] = mover
+        view._scaled_sprites.clear()
+        view.start_lag_heatmap()
+        self.wait_idle(view)
+
+        fills = view.canvas.find_withtag("lag-heatmap-fill")
+        sprites = view.canvas.find_withtag("cell-sprite")
+        outlines = view.canvas.find_withtag("lag-heatmap-outline")
+        self.assertTrue(fills)
+        self.assertTrue(sprites)
+        self.assertTrue(outlines)
+        stacking = list(view.canvas.find_all())
+        self.assertLess(stacking.index(fills[0]), stacking.index(sprites[0]))
+        self.assertLess(stacking.index(sprites[0]), stacking.index(outlines[0]))
+        self.assertEqual(view.canvas.itemcget(fills[0], "stipple"), "")
+
+        legend_text = {
+            view.canvas.itemcget(item, "text")
+            for item in view.canvas.find_withtag("lag-heatmap-legend")
+            if view.canvas.type(item) == "text"
+        }
+        assert view._lag_heat_scale is not None
+        expected_typical = (
+            f"TYPICAL  {view._lag_heat_scale.range_text(2)}"
+        )
+        self.assertIn(expected_typical, legend_text)
+
+        screen_x, screen_y = view._world_to_screen(1.5, 0.5)
+        view._on_motion(
+            SimpleNamespace(x=round(screen_x), y=round(screen_y))
+        )
+        hover_text = "\n".join(
+            view.canvas.itemcget(item, "text")
+            for item in view.canvas.find_withtag("lag-heatmap-hover")
+            if view.canvas.type(item) == "text"
+        )
+        self.assertIn("Peak/tick 20", hover_text)
+        self.assertIn("Total work 44", hover_text)
+        self.assertIn("Dominant: Push checks", hover_text)
+        self.assertIn("Generators 0", hover_text)
+        self.assertIn("Push checks 8", hover_text)
+        self.assertIn("peak 20/tick", view.cursor_var.get())
+        self.assertIn("total 44", view.cursor_var.get())
+
+    def test_heatmap_lod_aggregation_is_additive_before_viewport_culling(
+        self,
+    ) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+        view.start_lag_heatmap()
+        self.wait_idle(view)
+
+        combined = view._aggregate_lag_heatmap(2)[(0, 0)]
+        self.assertEqual(combined.workload, 48)
+        self.assertEqual(combined.generator_updates, 4)
+        self.assertEqual(combined.mover_updates, 4)
+        self.assertEqual(combined.push_visits, 8)
+        self.assertEqual(view._dominant_cause(combined), "Push checks")
+
+        # The x=1 source point is outside this visible cell, but belongs to the
+        # same 2x2 LOD region and must not disappear from that region's total.
+        view._last_visible = Bounds(0, 0, 0, 0)
+        view._lod_hidden = True
+        view._last_overview_bucket_size = 2
+        view._draw_lag_heatmap()
+        self.assertEqual(view._rendered_heatmap_buckets[(0, 0)].workload, 48)
+
+    def test_global_hotspot_stays_hot_when_panning_and_using_overview_lod(
+        self,
+    ) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+        normal = tuple(
+            LagHeatPoint(
+                index,
+                0,
+                10,
+                mover_updates=10,
+                peak_tick_workload=10,
+                sample_ticks=84,
+            )
+            for index in range(20)
+        )
+        hotspot = LagHeatPoint(
+            100,
+            0,
+            200,
+            push_visits=40,
+            peak_tick_workload=200,
+            sample_ticks=84,
+        )
+        view._heatmap_requested = True
+        view._heatmap = LagHeatmap(
+            ticks=84,
+            bucket_size=1,
+            points=normal + (hotspot,),
+            total_activity=400,
+            peak_activity=200,
+            reference_activity=10,
+            approximate=True,
+            peak_tick_workload=200,
+        )
+
+        view._last_visible = Bounds(100, 0, 100, 0)
+        view._lod_hidden = False
+        view._draw_lag_heatmap()
+        assert view._lag_heat_scale is not None
+        first_bounds = view._lag_heat_scale.upper_bounds
+        self.assertEqual(
+            view._lag_heat_scale.band(
+                view._rendered_heatmap_buckets[(100, 0)].heat_score
+            ),
+            4,
+        )
+        legend = " ".join(
+            view.canvas.itemcget(item, "text")
+            for item in view.canvas.find_withtag("lag-heatmap-legend")
+            if view.canvas.type(item) == "text"
+        )
+        self.assertIn("APPROXIMATE", legend)
+        self.assertIn("FULL PRINTER SCALE", legend)
+
+        view._last_visible = Bounds(0, 0, 2, 0)
+        view._draw_lag_heatmap()
+        assert view._lag_heat_scale is not None
+        self.assertEqual(view._lag_heat_scale.upper_bounds, first_bounds)
+
+        view._last_visible = Bounds(100, 0, 100, 0)
+        view._lod_hidden = True
+        view._last_overview_bucket_size = 2
+        view._draw_lag_heatmap()
+        assert view._lag_heat_scale is not None
+        hotspot_bucket = view._rendered_heatmap_buckets[(100, 0)]
+        self.assertEqual(view._lag_heat_scale.band(hotspot_bucket.heat_score), 4)
+
+    def test_heatmap_rendering_stays_capped_and_warms_up_to_output(self) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator(complete_tick=250)
+        simulator.plan.logical_period = 120
+        simulator.plan.sink_x = 34
+        simulator.plan.output_start_x = 24
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+        view.start_lag_heatmap()
+        self.wait_idle(view)
+
+        sample_ticks = 120
+        warmup = 260
+        self.assertEqual(
+            simulator.lag_calls,
+            [(
+                sample_ticks,
+                warmup,
+                view.LAG_HEATMAP_MAX_BUCKETS,
+            )],
+        )
+        self.assertIn("ticks 261-380", view.tick_var.get())
+
+        points = tuple(
+            LagHeatPoint(index, 0, 1, generator_updates=1)
+            for index in range(9)
+        )
+        view._heatmap = LagHeatmap(
+            ticks=84,
+            bucket_size=1,
+            points=points,
+            total_activity=9,
+            peak_activity=1,
+            reference_activity=1,
+        )
+        view._last_visible = Bounds(0, 0, 8, 0)
+        view._lod_hidden = False
+        with patch.object(view, "MAX_RENDERED_HEAT_BUCKETS", 2):
+            view._draw_lag_heatmap()
+        self.assertLessEqual(len(view._rendered_heatmap_buckets), 2)
+        self.assertLessEqual(
+            len(view.canvas.find_withtag("lag-heatmap-fill")),
+            2,
+        )
 
     def test_preview_pan_is_continuous_and_refreshes_final_viewport(self) -> None:
         view = self.make_view()

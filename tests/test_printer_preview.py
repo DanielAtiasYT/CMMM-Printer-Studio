@@ -20,10 +20,22 @@ from cmmm_printer_studio.printer import (
 )
 from cmmm_printer_studio.printer_preview import (
     CELL_TYPE_NAMES,
+    LAG_WORK_WEIGHTS,
+    MAX_EXACT_LAG_CELL_TICKS,
+    LagHeatmap,
+    LagHeatPoint,
     PreviewCancelled,
     PreviewCell,
     PreviewOverviewBucket,
     PrinterPreviewSimulator,
+    _LAG_DELETE,
+    _LAG_GENERATOR,
+    _LAG_MOVE,
+    _LAG_MOVER,
+    _LAG_PUSH,
+    _LAG_ROTATOR,
+    _LAG_SPAWN,
+    _LagActivityRecorder,
 )
 
 
@@ -450,6 +462,455 @@ class PrinterPreviewTests(unittest.TestCase):
         self.assertLess(plan.total_machine_cells, 100)
         simulator.step(3)
         self.assertEqual(simulator.tick, 3)
+
+    def test_lag_heatmap_is_deterministic_non_destructive_and_meaningful(
+        self,
+    ) -> None:
+        plan = create_plan(
+            snapshot_from_rows(["11111", "10101", "01110"]),
+            2,
+        )
+        simulator = PrinterPreviewSimulator(plan)
+        simulator.step(3)
+        before = simulator.snapshot()
+        progress: list[tuple[float, str]] = []
+
+        first = simulator.analyze_lag(
+            24,
+            max_buckets=100_000,
+            progress=lambda fraction, message: progress.append(
+                (fraction, message)
+            ),
+        )
+        second = simulator.analyze_lag(24, max_buckets=100_000)
+
+        self.assertIsInstance(first, LagHeatmap)
+        self.assertEqual(first, second)
+        self.assertEqual(simulator.snapshot(), before)
+        self.assertEqual(first.ticks, 24)
+        self.assertFalse(first.approximate)
+        self.assertEqual(first.bucket_size, 1)
+        self.assertTrue(first.points)
+        self.assertEqual(
+            first.total_activity,
+            sum(point.activity for point in first.points),
+        )
+        self.assertEqual(
+            first.peak_activity,
+            max(point.activity for point in first.points),
+        )
+        self.assertGreater(first.reference_activity, 0)
+        self.assertLessEqual(first.reference_activity, first.peak_activity)
+        self.assertGreaterEqual(
+            first.peak_tick_workload,
+            first.average_tick_workload,
+        )
+        self.assertLessEqual(first.peak_tick_workload, first.workload)
+        self.assertEqual(
+            first.average_workload_per_tick,
+            first.workload / first.ticks,
+        )
+        self.assertEqual(
+            [(point.y, point.x) for point in first.points],
+            sorted((point.y, point.x) for point in first.points),
+        )
+        for point in first.points:
+            self.assertEqual(
+                point.activity,
+                point.generator_updates * LAG_WORK_WEIGHTS["generator"]
+                + point.rotator_updates * LAG_WORK_WEIGHTS["rotator"]
+                + point.mover_updates * LAG_WORK_WEIGHTS["mover"]
+                + point.push_visits * LAG_WORK_WEIGHTS["push"]
+                + point.spawns * LAG_WORK_WEIGHTS["spawn"]
+                + point.deletes * LAG_WORK_WEIGHTS["delete"]
+                + point.moves * LAG_WORK_WEIGHTS["move"],
+            )
+            self.assertEqual(point.workload, point.activity)
+            self.assertGreaterEqual(
+                point.peak_tick_workload,
+                point.average_tick_workload,
+            )
+            self.assertLessEqual(point.peak_tick_workload, point.workload)
+            self.assertEqual(
+                point.average_workload_per_tick,
+                point.workload / first.ticks,
+            )
+            self.assertEqual(
+                point.total_events,
+                point.generator_updates
+                + point.rotator_updates
+                + point.mover_updates
+                + point.push_visits
+                + point.spawns
+                + point.deletes
+                + point.moves,
+            )
+            self.assertIn(
+                point.dominant_cause,
+                (*LAG_WORK_WEIGHTS, "none"),
+            )
+        category_totals = (
+            sum(point.generator_updates for point in first.points),
+            sum(point.rotator_updates for point in first.points),
+            sum(point.mover_updates for point in first.points),
+            sum(point.push_visits for point in first.points),
+            sum(point.spawns for point in first.points),
+            sum(point.deletes for point in first.points),
+            sum(point.moves for point in first.points),
+        )
+        self.assertTrue(all(total > 0 for total in category_totals))
+        self.assertGreater(
+            first.peak_activity,
+            min(point.activity for point in first.points),
+        )
+        self.assertEqual(progress[0], (0.0, "Preparing lag heatmap"))
+        self.assertEqual(progress[-1][0], 1.0)
+        with self.assertRaises(FrozenInstanceError):
+            first.points[0].activity = 0  # type: ignore[misc]
+
+    def test_lag_workload_fixture_has_exact_scores_and_explanations(
+        self,
+    ) -> None:
+        recorder = _LagActivityRecorder(bucket_size=1)
+        fixture_ticks = (
+            (
+                (_LAG_GENERATOR, 2),
+                (_LAG_ROTATOR, 1),
+                (_LAG_MOVER, 3),
+            ),
+            ((_LAG_PUSH, 4),),
+            (
+                (_LAG_SPAWN, 1),
+                (_LAG_DELETE, 2),
+                (_LAG_MOVE, 3),
+            ),
+        )
+        for fixture in fixture_ticks:
+            for counter, amount in fixture:
+                recorder.record(7, 11, counter, amount)
+            recorder.commit_tick()
+
+        heatmap = recorder.finish(3)
+        self.assertEqual(len(heatmap.points), 1)
+        point = heatmap.points[0]
+        self.assertIsInstance(point, LagHeatPoint)
+        self.assertEqual((point.x, point.y), (7, 11))
+        self.assertEqual(point.total_events, 16)
+        self.assertEqual(point.grid_mutations, 6)
+        self.assertEqual(
+            point.workload_breakdown,
+            (
+                ("generator", 2),
+                ("rotator", 3),
+                ("mover", 3),
+                ("push", 20),
+                ("spawn", 8),
+                ("delete", 14),
+                ("move", 18),
+            ),
+        )
+        self.assertEqual(point.workload, 68)
+        self.assertEqual(point.weighted_score, 68)
+        self.assertEqual(point.dominant_cause, "push")
+        self.assertEqual(point.sample_ticks, 3)
+        self.assertEqual(point.peak_tick_workload, 40)
+        self.assertAlmostEqual(point.average_tick_workload, 68 / 3)
+
+        self.assertEqual(heatmap.total_events, 16)
+        self.assertEqual(heatmap.total_grid_mutations, 6)
+        self.assertEqual(heatmap.total_generator_updates, 2)
+        self.assertEqual(heatmap.total_rotator_updates, 1)
+        self.assertEqual(heatmap.total_mover_updates, 3)
+        self.assertEqual(heatmap.total_push_visits, 4)
+        self.assertEqual(heatmap.total_spawns, 1)
+        self.assertEqual(heatmap.total_deletes, 2)
+        self.assertEqual(heatmap.total_moves, 3)
+        self.assertEqual(heatmap.workload, 68)
+        self.assertEqual(heatmap.weighted_score, 68)
+        self.assertEqual(heatmap.dominant_cause, "push")
+        self.assertEqual(heatmap.peak_activity, 68)
+        self.assertEqual(heatmap.reference_activity, 68)
+        self.assertEqual(heatmap.peak_tick_workload, 40)
+        self.assertAlmostEqual(heatmap.average_tick_workload, 68 / 3)
+
+    def test_lag_tick_peak_is_concurrent_not_sum_of_region_peaks(self) -> None:
+        recorder = _LagActivityRecorder(bucket_size=1)
+        recorder.record(0, 0, _LAG_PUSH, 10)  # 50 work
+        recorder.record(1, 0, _LAG_GENERATOR, 2)  # 2 work
+        recorder.commit_tick()
+        recorder.record(1, 0, _LAG_MOVE, 8)  # 48 work
+        recorder.commit_tick()
+
+        heatmap = recorder.finish(2)
+        points = {(point.x, point.y): point for point in heatmap.points}
+        self.assertEqual(points[(0, 0)].peak_tick_workload, 50)
+        self.assertEqual(points[(1, 0)].peak_tick_workload, 48)
+        self.assertEqual(heatmap.peak_tick_workload, 52)
+        self.assertNotEqual(
+            heatmap.peak_tick_workload,
+            sum(point.peak_tick_workload for point in heatmap.points),
+        )
+        self.assertEqual(heatmap.average_tick_workload, 50.0)
+        self.assertEqual(points[(0, 0)].average_tick_workload, 25.0)
+        self.assertEqual(points[(1, 0)].average_tick_workload, 25.0)
+
+    def test_lag_warmup_is_unrecorded_deterministic_and_non_destructive(
+        self,
+    ) -> None:
+        simulator = PrinterPreviewSimulator(
+            create_plan(snapshot_from_rows(["11111", "10101"]), 2)
+        )
+        simulator.step(3)
+        before = simulator.snapshot()
+
+        warmed = simulator.analyze_lag(
+            7,
+            warmup_ticks=11,
+            max_buckets=100_000,
+        )
+        repeat = simulator.analyze_lag(
+            7,
+            warmup_ticks=11,
+            max_buckets=100_000,
+        )
+        manually_warmed = simulator.clone()
+        manually_warmed.step(11)
+        direct = manually_warmed.analyze_lag(7, max_buckets=100_000)
+
+        self.assertEqual(warmed, repeat)
+        self.assertEqual(simulator.snapshot(), before)
+        self.assertEqual(warmed.warmup_ticks, 11)
+        self.assertEqual(direct.warmup_ticks, 0)
+        self.assertEqual(warmed.points, direct.points)
+        self.assertEqual(warmed.total_activity, direct.total_activity)
+        self.assertEqual(warmed.workload_breakdown, direct.workload_breakdown)
+
+        live_cells = before.live_cell_count
+        with patch(
+            "cmmm_printer_studio.printer_preview."
+            "MAX_EXACT_LAG_CELL_TICKS",
+            live_cells,
+        ), patch.object(
+            simulator,
+            "clone",
+            side_effect=AssertionError("warmup must count toward budget"),
+        ):
+            estimated = simulator.analyze_lag(1, warmup_ticks=1)
+        self.assertTrue(estimated.approximate)
+        self.assertEqual(estimated.warmup_ticks, 1)
+        self.assertEqual(MAX_EXACT_LAG_CELL_TICKS, 1_250_000)
+
+    def test_large_lag_profile_uses_deterministic_structural_fallback(
+        self,
+    ) -> None:
+        simulator = PrinterPreviewSimulator(
+            create_plan(
+                snapshot_from_rows(["11111", "10101", "01110"]),
+                2,
+            )
+        )
+        simulator.step(3)
+        before = simulator.snapshot()
+        progress: list[tuple[float, str]] = []
+
+        with patch(
+            "cmmm_printer_studio.printer_preview."
+            "MAX_EXACT_LAG_CELL_TICKS",
+            0,
+        ), patch.object(
+            simulator,
+            "clone",
+            side_effect=AssertionError("fallback must not clone"),
+        ):
+            first = simulator.analyze_lag(
+                84,
+                max_buckets=100_000,
+                progress=lambda fraction, message: progress.append(
+                    (fraction, message)
+                ),
+            )
+            second = simulator.analyze_lag(84, max_buckets=100_000)
+
+        self.assertTrue(first.approximate)
+        self.assertEqual(first, second)
+        self.assertEqual(simulator.snapshot(), before)
+        self.assertTrue(first.points)
+        self.assertEqual(first.bucket_size, 1)
+        self.assertEqual(
+            first.total_activity,
+            sum(point.activity for point in first.points),
+        )
+        for point in first.points:
+            self.assertEqual(
+                point.activity,
+                sum(score for _, score in point.workload_breakdown),
+            )
+        self.assertEqual(
+            first.total_activity,
+            sum(score for _, score in first.workload_breakdown),
+        )
+        self.assertIn(first.dominant_cause, LAG_WORK_WEIGHTS)
+        self.assertEqual(
+            first.peak_tick_workload,
+            (first.workload + first.ticks - 1) // first.ticks,
+        )
+        for point in first.points:
+            self.assertEqual(
+                point.peak_tick_workload,
+                (point.workload + first.ticks - 1) // first.ticks,
+            )
+            self.assertEqual(
+                point.average_tick_workload,
+                point.workload / first.ticks,
+            )
+        generator_updates = sum(
+            point.generator_updates for point in first.points
+        )
+        rotator_updates = sum(
+            point.rotator_updates for point in first.points
+        )
+        mover_updates = sum(point.mover_updates for point in first.points)
+        push_visits = sum(point.push_visits for point in first.points)
+        self.assertGreater(generator_updates, 0)
+        self.assertGreater(rotator_updates, 0)
+        self.assertGreater(mover_updates, 0)
+        self.assertGreater(push_visits, mover_updates)
+        self.assertTrue(
+            all(
+                value % first.ticks == 0
+                for point in first.points
+                for value in (
+                    point.generator_updates,
+                    point.rotator_updates,
+                    point.mover_updates,
+                    point.push_visits,
+                )
+            )
+        )
+        mutation_events = sum(
+            point.spawns + point.deletes + point.moves
+            for point in first.points
+        )
+        self.assertGreater(mutation_events, 0)
+        self.assertEqual(mutation_events, first.total_grid_mutations)
+        self.assertEqual(mutation_events % first.ticks, 0)
+        self.assertEqual(progress[0], (0.0, "Preparing lag heatmap"))
+        self.assertEqual(
+            progress[-1],
+            (1.0, "Large-printer lag estimate ready"),
+        )
+        with self.assertRaises(FrozenInstanceError):
+            first.approximate = False  # type: ignore[misc]
+
+    def test_structural_lag_fallback_cancels_during_large_scan(self) -> None:
+        width = 50
+        snapshot = DrawingSnapshot(
+            bounds=Bounds(0, 0, width - 1, width - 1),
+            pixel_count=width * width,
+            rows=tuple((y, tuple(range(width))) for y in range(width)),
+        )
+        simulator = PrinterPreviewSimulator(create_plan(snapshot, 2))
+        before = simulator.snapshot()
+        cancelled = threading.Event()
+
+        def cancel_after_scan_starts(fraction: float, _message: str) -> None:
+            if fraction > 0.0:
+                cancelled.set()
+
+        with patch(
+            "cmmm_printer_studio.printer_preview."
+            "MAX_EXACT_LAG_CELL_TICKS",
+            0,
+        ), self.assertRaises(PreviewCancelled):
+            simulator.analyze_lag(
+                84,
+                cancel_event=cancelled,
+                progress=cancel_after_scan_starts,
+            )
+
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(simulator.snapshot(), before)
+
+    def test_lag_heatmap_cancellation_never_mutates_source(self) -> None:
+        simulator = PrinterPreviewSimulator(
+            create_plan(snapshot_from_rows(["10101", "01110"]), 2)
+        )
+        simulator.step(4)
+        before = simulator.snapshot()
+        cancelled = threading.Event()
+
+        def cancel_during_profile(fraction: float, _message: str) -> None:
+            if fraction >= 0.2:
+                cancelled.set()
+
+        with self.assertRaises(PreviewCancelled):
+            simulator.analyze_lag(
+                100,
+                cancel_event=cancelled,
+                progress=cancel_during_profile,
+            )
+        self.assertEqual(simulator.snapshot(), before)
+
+        cancelled.set()
+        with self.assertRaises(PreviewCancelled):
+            simulator.analyze_lag(1, cancel_event=cancelled)
+        self.assertEqual(simulator.snapshot(), before)
+
+    def test_lag_heatmap_spatial_buckets_have_a_hard_world_bound(self) -> None:
+        snapshot = DrawingSnapshot(
+            bounds=Bounds(0, 0, 999, 999),
+            pixel_count=2,
+            rows=((0, (0,)), (999, (999,))),
+        )
+        simulator = PrinterPreviewSimulator(create_plan(snapshot, 0))
+        heatmap = simulator.analyze_lag(2, max_buckets=7)
+
+        self.assertGreater(heatmap.bucket_size, 1)
+        self.assertLessEqual(len(heatmap.points), 7)
+        columns = (
+            simulator.plan.world_width + heatmap.bucket_size - 1
+        ) // heatmap.bucket_size
+        rows = (
+            simulator.plan.world_height + heatmap.bucket_size - 1
+        ) // heatmap.bucket_size
+        self.assertLessEqual(columns * rows, 7)
+        self.assertTrue(
+            all(
+                point.x % heatmap.bucket_size == 0
+                and point.y % heatmap.bucket_size == 0
+                for point in heatmap.points
+            )
+        )
+
+    def test_lag_heatmap_validates_arguments_before_cloning(self) -> None:
+        simulator = PrinterPreviewSimulator(
+            create_plan(snapshot_from_rows(["101", "010"]), 1)
+        )
+        before = simulator.snapshot()
+        for ticks in (0, -1, True, 1.5, "4"):
+            with self.subTest(ticks=ticks):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    simulator.analyze_lag(ticks)  # type: ignore[arg-type]
+                self.assertEqual(simulator.snapshot(), before)
+        for max_buckets in (0, -1, True, 1.5, "4"):
+            with self.subTest(max_buckets=max_buckets):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    simulator.analyze_lag(
+                        1,
+                        max_buckets=max_buckets,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(simulator.snapshot(), before)
+        for warmup_ticks in (-1, True, 1.5, "4"):
+            with self.subTest(warmup_ticks=warmup_ticks):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "non-negative integer",
+                ):
+                    simulator.analyze_lag(
+                        1,
+                        warmup_ticks=warmup_ticks,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(simulator.snapshot(), before)
 
     def test_validation_cancellation_and_progress(self) -> None:
         plan = create_plan(snapshot_from_rows(["101", "010"]), 1)
