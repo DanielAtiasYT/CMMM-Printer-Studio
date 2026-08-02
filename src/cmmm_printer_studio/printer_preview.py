@@ -24,9 +24,9 @@ CELL_TYPE_NAMES = (
     "rotator_counterclockwise",
     "mover",
     "slider",
-    "enemy",
+    "push",
     "wall",
-    "cell_7",
+    "enemy",
     "trash",
 )
 _ALPHABET_INDEX = {character: value for value, character in enumerate(ALPHABET)}
@@ -259,6 +259,30 @@ class PrinterPreviewSimulator:
     def output_bounds(self) -> Bounds:
         return Bounds(
             self.plan.output_start_x,
+            self.plan.output_first_y,
+            self.plan.output_start_x + self.plan.logical_period - 1,
+            self.plan.output_first_y + self.plan.drawing_height - 1,
+        )
+
+    @property
+    def drawing_output_bounds(self) -> Bounds:
+        """Return the yellow drawing portion of the repeating output window."""
+
+        return Bounds(
+            self.plan.output_start_x,
+            self.plan.output_first_y,
+            self.plan.output_start_x + self.plan.drawing_width - 1,
+            self.plan.output_first_y + self.plan.drawing_height - 1,
+        )
+
+    @property
+    def reset_output_bounds(self) -> Bounds | None:
+        """Return the green blank-reset portion, or ``None`` when disabled."""
+
+        if self.plan.reset_blocks <= 0:
+            return None
+        return Bounds(
+            self.plan.output_start_x + self.plan.drawing_width,
             self.plan.output_first_y,
             self.plan.output_start_x + self.plan.logical_period - 1,
             self.plan.output_first_y + self.plan.drawing_height - 1,

@@ -12,7 +12,10 @@ from test_support import SOURCE_ROOT  # noqa: F401
 from cmmm_printer_studio.app import PrinterStudioApp
 from cmmm_printer_studio.canvas_view import SelectionClipboard
 from cmmm_printer_studio.model import Bounds, PixelCommand
-from cmmm_printer_studio.preview_view import PrinterPreviewView
+from cmmm_printer_studio.preview_view import (
+    PrinterPreviewView,
+    _interpolate_cells,
+)
 from cmmm_printer_studio.printer_preview import (
     PreviewCell,
     PreviewFrame,
@@ -49,6 +52,8 @@ class _RecordingSimulator:
         self.plan = SimpleNamespace(first_complete_tick=complete_tick)
         self.initial_machine_bounds = Bounds(0, 0, 9, 7)
         self.output_bounds = Bounds(20, 1, 24, 4)
+        self.drawing_output_bounds = Bounds(20, 1, 22, 4)
+        self.reset_output_bounds = Bounds(23, 1, 24, 4)
         self.tick = 0
         self.snapshot_bounds: list[Bounds | None] = []
         self.step_bounds: list[Bounds | None] = []
@@ -56,7 +61,7 @@ class _RecordingSimulator:
 
     def _frame(self, visible: Bounds | None) -> PreviewFrame:
         all_cells = (
-            PreviewCell(1, 3, 0, 1, 1),
+            PreviewCell(1, 3, 0, 1 + self.tick, 1),
             PreviewCell(2, 0, 1, 200, 200),
         )
         cells = (
@@ -467,9 +472,199 @@ class PrinterPreviewViewTests(PreviewTkTestCase):
 
     def wait_idle(self, view: PrinterPreviewView) -> None:
         self.pump_until(
-            lambda: view._operation_thread is None and view._poll_after_id is None,
+            lambda: (
+                view._operation_thread is None
+                and view._poll_after_id is None
+                and view._animation_after_id is None
+                and view._animation_to_frame is None
+            ),
             message="preview operation did not become idle",
         )
+
+    def test_world_y_is_rendered_upright_and_zoom_keeps_its_anchor(self) -> None:
+        view = self.make_view()
+        view._offset_x = 100.0
+        view._offset_y = 240.0
+        view._scale = 10.0
+
+        self.assertEqual(view._world_to_screen(2, 3), (120.0, 210.0))
+        self.assertLess(
+            view._world_to_screen(2, 4)[1],
+            view._world_to_screen(2, 3)[1],
+            "higher CMMM world rows must be higher on screen",
+        )
+
+        anchor_x, anchor_y = 315.0, 275.0
+        world_before = (
+            (anchor_x - view._offset_x) / view._scale,
+            (view._offset_y - anchor_y) / view._scale,
+        )
+        view._zoom_at(1.25, anchor_x, anchor_y)
+        world_after = (
+            (anchor_x - view._offset_x) / view._scale,
+            (view._offset_y - anchor_y) / view._scale,
+        )
+        self.assertAlmostEqual(world_before[0], world_after[0])
+        self.assertAlmostEqual(world_before[1], world_after[1])
+
+    def test_exact_sprite_rotation_is_clockwise_without_mirroring(self) -> None:
+        view = self.make_view()
+        source = tk.PhotoImage(master=view, width=2, height=2)
+        source.put("#ff0000", to=(0, 0))
+        source.put("#00ff00", to=(1, 0))
+        source.put("#0000ff", to=(0, 1))
+        source.put("#ffffff", to=(1, 1))
+
+        clockwise = view._rotate_photo_clockwise(source, 1)
+        self.assertEqual(clockwise.get(1, 0), (255, 0, 0))
+        self.assertEqual(clockwise.get(1, 1), (0, 255, 0))
+        self.assertEqual(clockwise.get(0, 0), (0, 0, 255))
+        self.assertEqual(clockwise.get(0, 1), (255, 255, 255))
+
+    def test_preview_guides_use_yellow_drawing_and_green_reset_regions(self) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator()
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+
+        outlines = {
+            view.canvas.itemcget(item, "outline")
+            for item in view.canvas.find_withtag("world")
+            if view.canvas.type(item) == "rectangle"
+        }
+        self.assertIn(view.YELLOW.lower(), {color.lower() for color in outlines})
+        self.assertIn("#79e39b", {color.lower() for color in outlines})
+
+        if not view._oriented_sprites:
+            self.skipTest("original CMMM Default icon pack is not installed")
+        self.assertTrue(view.canvas.find_withtag("cell-sprite"))
+        cell_items = [
+            item
+            for item in view.canvas.find_withtag("world")
+            if any(
+                tag.startswith("cell-type-")
+                for tag in view.canvas.gettags(item)
+            )
+        ]
+        self.assertTrue(cell_items)
+        self.assertTrue(
+            all(view.canvas.type(item) == "image" for item in cell_items)
+        )
+
+    def test_interpolation_matches_stable_ids_at_fractional_positions(self) -> None:
+        previous = PreviewFrame(
+            tick=4,
+            world_width=20,
+            world_height=20,
+            playing=False,
+            cells=(
+                PreviewCell(10, 3, 0, 2, 5),
+                PreviewCell(11, 8, 0, 7, 5),
+            ),
+            live_cell_count=2,
+            mover_count=1,
+        )
+        current = PreviewFrame(
+            tick=5,
+            world_width=20,
+            world_height=20,
+            playing=False,
+            cells=(
+                PreviewCell(10, 3, 0, 3, 5),
+                PreviewCell(12, 3, 1, 9, 5),
+            ),
+            live_cell_count=2,
+            mover_count=2,
+        )
+
+        quarter = {
+            cell.cell_id: cell
+            for cell in _interpolate_cells(previous, current, 0.25)
+        }
+        self.assertEqual(quarter[10].x, 2.25)
+        self.assertEqual(quarter[10].y, 5.0)
+        self.assertEqual(quarter[11].x, 7.0)
+        self.assertEqual(quarter[12].x, 9.0)
+
+        finished = {
+            cell.cell_id: cell
+            for cell in _interpolate_cells(previous, current, 1.0)
+        }
+        self.assertEqual(finished[10].x, 3.0)
+        self.assertNotIn(11, finished)
+
+    def test_manual_step_renders_intermediate_positions_before_exact_tick(self) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator(complete_tick=5)
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+
+        drawn_x: list[float] = []
+        original_draw = view._draw_cell
+
+        def recording_draw(cell):
+            if cell.cell_id == 1:
+                drawn_x.append(float(cell.x))
+            original_draw(cell)
+
+        view._draw_cell = recording_draw  # type: ignore[method-assign]
+        view.step()
+        self.pump_until(
+            lambda: any(1.0 < x < 2.0 for x in drawn_x),
+            message="step snapped without a fractional render position",
+        )
+        # The immutable exact frame is committed only after its visual motion.
+        self.assertEqual(view.frame.tick, 0)
+        self.wait_idle(view)
+        self.assertEqual(view.frame.tick, 1)
+        self.assertAlmostEqual(drawn_x[-1], 2.0)
+        self.assertGreaterEqual(
+            len({round(x, 3) for x in drawn_x if 1.0 <= x <= 2.0}),
+            3,
+        )
+
+    def test_speed_change_applies_during_current_smooth_transition(self) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator(complete_tick=5)
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+
+        view.speed_var.set("0.25x")
+        view.step()
+        self.pump_until(
+            lambda: 0.02 < view._animation_progress < 0.5,
+            message="slow transition did not begin",
+        )
+        progress_before = view._animation_progress
+        view.speed_var.set("8x")
+        self.wait_idle(view)
+        self.assertGreater(progress_before, 0.0)
+        self.assertEqual(view.frame.tick, 1)
+
+    def test_pause_finishes_current_motion_then_stops_on_exact_tick(self) -> None:
+        view = self.make_view()
+        simulator = _RecordingSimulator(complete_tick=5)
+        view.load_simulator(simulator)  # type: ignore[arg-type]
+        self.wait_idle(view)
+
+        view.speed_var.set("0.5x")
+        view.toggle_play()
+        self.pump_until(
+            lambda: 0.02 < view._animation_progress < 0.8,
+            message="playback transition did not begin",
+        )
+        view.toggle_play()
+        self.assertFalse(view._playing)
+        self.assertIsNotNone(view._animation_to_frame)
+
+        # Pausing never snaps a cell halfway between grid states. It completes
+        # the already-started smooth tick, then launches no further workers.
+        self.wait_idle(view)
+        self.assertEqual(view.frame.tick, 1)
+        time.sleep(0.08)
+        self.root.update()
+        self.assertEqual(view.frame.tick, 1)
+        self.assertIsNone(view._operation_thread)
 
     def test_async_snapshot_step_play_reset_and_viewport_culling(self) -> None:
         view = self.make_view()
@@ -495,13 +690,25 @@ class PrinterPreviewViewTests(PreviewTkTestCase):
         self.pump_until(
             lambda: (
                 view.frame is not None
-                and view.frame.tick == simulator.plan.first_complete_tick
-                and not view._playing
-                and view._operation_thread is None
+                and view.frame.tick >= simulator.plan.first_complete_tick + 2
+                and view._playing
             ),
-            message="play did not stop at the first complete tick",
+            message="play did not continue beyond the first complete tick",
         )
+        self.assertEqual(str(view.play_button["text"]), "PAUSE  [SPACE]")
+        view.toggle_play()
+        self.wait_idle(view)
+        paused_tick = view.frame.tick
         self.assertEqual(str(view.play_button["text"]), "PLAY  [SPACE]")
+
+        view.toggle_play()
+        self.pump_until(
+            lambda: view.frame is not None and view.frame.tick >= paused_tick + 2,
+            message="resumed play fell back to one-step mode",
+        )
+        self.assertTrue(view._playing)
+        view.toggle_play()
+        self.wait_idle(view)
 
         view.reset()
         self.wait_idle(view)
@@ -548,6 +755,8 @@ class PrinterPreviewViewTests(PreviewTkTestCase):
         self.assertIsNone(view.frame)
         self.assertIsNone(view._poll_after_id)
         self.assertIsNone(view._play_after_id)
+        self.assertIsNone(view._animation_after_id)
+        self.assertIsNone(view._animation_to_frame)
         self.assertIsNone(view._render_after_id)
 
 

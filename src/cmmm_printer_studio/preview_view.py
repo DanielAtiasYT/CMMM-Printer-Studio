@@ -3,11 +3,17 @@ from __future__ import annotations
 import math
 import queue
 import threading
+import time
 import tkinter as tk
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from tkinter import ttk
 
+from .cmmm_sprites import (
+    ExactCmmmSpritePackError,
+    load_exact_cmmm_sprite_pack,
+)
 from .model import Bounds
 from .printer_preview import (
     PreviewCancelled,
@@ -22,6 +28,74 @@ class _OperationResult:
     session: int
     kind: str
     payload: object
+
+
+@dataclass(frozen=True, slots=True)
+class _RenderedCell:
+    """A preview cell whose position may be between two exact grid states."""
+
+    cell_id: int
+    cell_type: int
+    direction: int
+    x: float
+    y: float
+
+
+def _interpolate_cells(
+    previous: PreviewFrame,
+    current: PreviewFrame,
+    progress: float,
+) -> tuple[_RenderedCell, ...]:
+    """Match stable cell IDs and interpolate positions between exact ticks.
+
+    Simulation frames remain immutable integer grid states. Only this render
+    projection contains fractional positions, so smoothing can never alter the
+    machine's behaviour. Newly generated cells appear at their new grid cell;
+    cells consumed by trash remain at their last position until the transition
+    finishes.
+    """
+
+    fraction = max(0.0, min(1.0, float(progress)))
+    previous_by_id = {cell.cell_id: cell for cell in previous.cells}
+    current_ids: set[int] = set()
+    rendered: list[_RenderedCell] = []
+
+    for cell in current.cells:
+        current_ids.add(cell.cell_id)
+        old = previous_by_id.get(cell.cell_id)
+        if old is None:
+            x = float(cell.x)
+            y = float(cell.y)
+            direction = cell.direction
+        else:
+            x = old.x + (cell.x - old.x) * fraction
+            y = old.y + (cell.y - old.y) * fraction
+            # Direction changes happen on the exact tick boundary. Holding the
+            # old direction during the movement avoids an early visual rotate.
+            direction = old.direction if fraction < 1.0 else cell.direction
+        rendered.append(
+            _RenderedCell(
+                cell.cell_id,
+                cell.cell_type,
+                direction,
+                x,
+                y,
+            )
+        )
+
+    if fraction < 1.0:
+        for cell in previous.cells:
+            if cell.cell_id not in current_ids:
+                rendered.append(
+                    _RenderedCell(
+                        cell.cell_id,
+                        cell.cell_type,
+                        cell.direction,
+                        float(cell.x),
+                        float(cell.y),
+                    )
+                )
+    return tuple(rendered)
 
 
 class PrinterPreviewView(tk.Frame):
@@ -40,7 +114,7 @@ class PrinterPreviewView(tk.Frame):
     MUTED = "#9BA9B7"
     CYAN = "#54D8FF"
     YELLOW = "#FFD84A"
-    GREEN = "#61E68B"
+    GREEN = "#79E39B"
     DANGER = "#FF6B72"
     GRID = "#252E38"
     MAX_DETAILED_AREA = 45_000
@@ -48,31 +122,10 @@ class PrinterPreviewView(tk.Frame):
     MIN_ZOOM = 0.04
     MAX_ZOOM = 56.0
     BASE_TICK_MS = 120
+    ANIMATION_FRAME_MS = 16
     SPEEDS = ("0.25x", "0.5x", "1x", "2x", "4x", "8x")
 
-    CELL_COLORS = {
-        0: "#FF7A3D",  # generator
-        1: "#B75CFF",  # clockwise rotator
-        2: "#E54BFF",  # counter-clockwise rotator
-        3: "#5B8EFF",  # mover
-        4: "#45D58A",  # slider
-        5: "#FF5B64",  # enemy / legacy cell
-        6: "#9AA6B2",  # wall
-        7: "#A56A5B",  # legacy cell 7
-        8: "#FF4FC3",  # trash
-    }
-    CELL_LABELS = {
-        0: "G",
-        1: "CW",
-        2: "CCW",
-        3: "M",
-        4: "S",
-        5: "E",
-        6: "W",
-        7: "7",
-        8: "T",
-    }
-    DIRECTIONS = ((1, 0), (0, -1), (-1, 0), (0, 1))
+    MAX_SPRITE_CACHE_ITEMS = 288
 
     def __init__(
         self,
@@ -95,13 +148,23 @@ class PrinterPreviewView(tk.Frame):
         self._operation_visible: Bounds | None = None
         self._poll_after_id: str | None = None
         self._play_after_id: str | None = None
+        self._animation_after_id: str | None = None
         self._render_after_id: str | None = None
+        self._animation_from_frame: PreviewFrame | None = None
+        self._animation_to_frame: PreviewFrame | None = None
+        self._animation_progress = 0.0
+        self._animation_last_time: float | None = None
+        self._animation_visible: Bounds | None = None
         self._pan_anchor: tuple[int, int, float, float] | None = None
         self._offset_x = 40.0
         self._offset_y = 40.0
         self._scale = 16.0
         self._lod_hidden = False
         self._last_visible: Bounds | None = None
+        self._oriented_sprites: dict[tuple[int, int], tk.PhotoImage] = {}
+        self._scaled_sprites: OrderedDict[
+            tuple[int, int, int], tk.PhotoImage
+        ] = OrderedDict()
 
         self.speed_var = tk.StringVar(value="1x")
         self.tick_var = tk.StringVar(value="Tick 0")
@@ -109,9 +172,101 @@ class PrinterPreviewView(tk.Frame):
         self.stats_var = tk.StringVar(value="Preparing printer preview")
         self.cursor_var = tk.StringVar(value="")
         self.loading_var = tk.StringVar(value="Preparing printer preview...")
+        self.icon_status_var = tk.StringVar(
+            value="Looking for the original CMMM icon pack..."
+        )
 
         self._build_layout()
         self._bind_events()
+
+    def _load_exact_cmmm_sprites(self) -> None:
+        """Load CMMM's user-owned Default pack without redistributing it."""
+
+        self._oriented_sprites.clear()
+        self._scaled_sprites.clear()
+        try:
+            pack = load_exact_cmmm_sprite_pack()
+            for sprite in pack.sprites:
+                source = tk.PhotoImage(master=self, file=str(sprite.path))
+                if (source.width(), source.height()) != (16, 16):
+                    raise tk.TclError(
+                        f"{sprite.filename} did not load as a 16 x 16 image"
+                    )
+                self._oriented_sprites[(sprite.cell_type, 0)] = source
+                for direction in range(1, 4):
+                    self._oriented_sprites[(
+                        sprite.cell_type,
+                        direction,
+                    )] = self._rotate_photo_clockwise(source, direction)
+        except ExactCmmmSpritePackError:
+            self._oriented_sprites.clear()
+            self.icon_status_var.set(
+                "Original CMMM icons unavailable - launch CMMM once to install its Default pack"
+            )
+        except (OSError, tk.TclError) as error:
+            self._oriented_sprites.clear()
+            self.icon_status_var.set(
+                f"Original CMMM icons could not be loaded: {error}"
+            )
+        else:
+            self.icon_status_var.set(
+                "Using the actual original CMMM icons from your installed Default pack"
+            )
+
+    def _rotate_photo_clockwise(
+        self,
+        source: tk.PhotoImage,
+        quarter_turns: int,
+    ) -> tk.PhotoImage:
+        """Return a pixel-exact clockwise rotation using Tk only."""
+
+        turns = quarter_turns % 4
+        if turns == 0:
+            return source
+        width = source.width()
+        height = source.height()
+        if width != height:
+            raise tk.TclError("CMMM directional sprites must be square")
+        result = tk.PhotoImage(master=self, width=width, height=height)
+        last = width - 1
+        for source_y in range(height):
+            for source_x in range(width):
+                if turns == 1:
+                    target_x, target_y = last - source_y, source_x
+                elif turns == 2:
+                    target_x, target_y = last - source_x, last - source_y
+                else:
+                    target_x, target_y = source_y, last - source_x
+                if source.transparency_get(source_x, source_y):
+                    continue
+                red, green, blue = source.get(source_x, source_y)[:3]
+                result.put(
+                    f"#{red:02x}{green:02x}{blue:02x}",
+                    to=(target_x, target_y),
+                )
+        return result
+
+    def _scaled_sprite(
+        self,
+        cell_type: int,
+        direction: int,
+    ) -> tk.PhotoImage | None:
+        """Return a nearest-neighbour sprite matching the current cell size."""
+
+        size = max(1, int(round(self._scale)))
+        key = (cell_type, direction % 4, size)
+        cached = self._scaled_sprites.get(key)
+        if cached is not None:
+            self._scaled_sprites.move_to_end(key)
+            return cached
+        source = self._oriented_sprites.get((cell_type, direction % 4))
+        if source is None:
+            return None
+        scaled = source.zoom(size, size).subsample(16, 16)
+        self._scaled_sprites[key] = scaled
+        if len(self._scaled_sprites) > self.MAX_SPRITE_CACHE_ITEMS:
+            self._scaled_sprites.popitem(last=False)
+        return scaled
 
     def _button(
         self,
@@ -325,7 +480,7 @@ class PrinterPreviewView(tk.Frame):
         ).pack(side="left", padx=22)
         tk.Label(
             footer,
-            text="Orange Generator   Purple Rotator   Blue Mover   Green Slider   Gray Wall   Pink Trash",
+            textvariable=self.icon_status_var,
             background=self.HEADER,
             foreground=self.MUTED,
             font=("Segoe UI", 8),
@@ -368,6 +523,8 @@ class PrinterPreviewView(tk.Frame):
     def activate(self) -> None:
         self._active = True
         self._session += 1
+        if not self._oriented_sprites:
+            self._load_exact_cmmm_sprites()
         self.after_idle(self.canvas.focus_set)
 
     def deactivate(self) -> None:
@@ -375,6 +532,7 @@ class PrinterPreviewView(tk.Frame):
         self._playing = False
         self._session += 1
         self._cancel_scheduled()
+        self._clear_animation()
         if self._operation_cancel is not None:
             self._operation_cancel.set()
         self._operation_cancel = None
@@ -417,6 +575,7 @@ class PrinterPreviewView(tk.Frame):
     def load_simulator(self, simulator: PrinterPreviewSimulator) -> None:
         if not self._active:
             return
+        self._clear_animation()
         self.simulator = simulator
         self.frame = None
         self._playing = False
@@ -437,7 +596,11 @@ class PrinterPreviewView(tk.Frame):
             return
         self._playing = not self._playing
         self._update_play_button()
-        if self._playing and self._operation_thread is None:
+        if (
+            self._playing
+            and self._operation_thread is None
+            and self._animation_to_frame is None
+        ):
             self._schedule_play(0)
         else:
             self._cancel_play_timer()
@@ -448,7 +611,11 @@ class PrinterPreviewView(tk.Frame):
         )
 
     def step(self) -> None:
-        if self.simulator is None or self._operation_thread is not None:
+        if (
+            self.simulator is None
+            or self._operation_thread is not None
+            or self._animation_to_frame is not None
+        ):
             return
         self._playing = False
         self._update_play_button()
@@ -456,7 +623,11 @@ class PrinterPreviewView(tk.Frame):
         self._start_operation("step", 1)
 
     def reset(self) -> None:
-        if self.simulator is None or self._operation_thread is not None:
+        if (
+            self.simulator is None
+            or self._operation_thread is not None
+            or self._animation_to_frame is not None
+        ):
             return
         self._playing = False
         self._update_play_button()
@@ -464,23 +635,34 @@ class PrinterPreviewView(tk.Frame):
         self._start_operation("reset")
 
     def _request_snapshot(self) -> None:
-        if self.simulator is None or self._operation_thread is not None:
+        if (
+            self.simulator is None
+            or self._operation_thread is not None
+            or self._animation_to_frame is not None
+        ):
             return
         self._start_operation("snapshot")
 
     def _schedule_play(self, delay_ms: int | None = None) -> None:
         self._cancel_play_timer()
-        if not self._active or not self._playing or self.simulator is None:
+        if (
+            not self._active
+            or not self._playing
+            or self.simulator is None
+            or self._animation_to_frame is not None
+        ):
             return
-        speed = float(self.speed_var.get().removesuffix("x"))
-        delay = max(12, int(self.BASE_TICK_MS / speed)) if delay_ms is None else delay_ms
+        # Tick time is represented by the smooth transition itself. Starting
+        # the next worker immediately after it finishes avoids accidentally
+        # counting the selected delay twice.
+        delay = 0 if delay_ms is None else delay_ms
         self._play_after_id = self.after(delay, self._play_tick)
 
     def _play_tick(self) -> None:
         self._play_after_id = None
         if not self._active or not self._playing or self.simulator is None:
             return
-        if self._operation_thread is None:
+        if self._operation_thread is None and self._animation_to_frame is None:
             self._start_operation("step", 1)
         else:
             self._schedule_play(20)
@@ -515,7 +697,7 @@ class PrinterPreviewView(tk.Frame):
                     payload = simulator.snapshot(visible)
                 else:
                     raise ValueError(f"Unknown preview operation: {kind}")
-                self._operation_queue.put(_OperationResult(session, "frame", payload))
+                self._operation_queue.put(_OperationResult(session, kind, payload))
             except PreviewCancelled:
                 self._operation_queue.put(_OperationResult(session, "cancelled", None))
             except BaseException as error:
@@ -548,32 +730,125 @@ class PrinterPreviewView(tk.Frame):
         self._operation_thread = None
         self._operation_cancel = None
         self._operation_visible = None
-        self._set_busy(False)
-        if matched.kind == "frame":
+        if matched.kind in {"step", "reset", "snapshot"}:
             assert isinstance(matched.payload, PreviewFrame)
-            self.frame = matched.payload
-            current_visible = self._simulation_visible_bounds()
-            self._render_frame()
-            self._update_stats()
-            simulator = self.simulator
-            if (
-                self._playing
-                and simulator is not None
-                and self.frame.tick >= simulator.plan.first_complete_tick
-            ):
-                self._playing = False
-                self._update_play_button()
-                self.stats_var.set(
-                    "Print complete - Reset to watch again or Step to inspect later ticks"
-                )
-            if self._playing:
-                self._schedule_play()
-            elif current_visible != operation_visible:
-                self._request_snapshot()
+            if matched.kind == "step" and self.frame is not None:
+                self._begin_animation(matched.payload, operation_visible)
+            else:
+                self._set_busy(False)
+                self.frame = matched.payload
+                self._render_frame()
+                self._update_stats()
+                self._after_frame_committed(operation_visible)
         elif matched.kind == "error":
+            self._set_busy(False)
             self._playing = False
             self._update_play_button()
             self.set_error(str(matched.payload))
+        else:
+            self._set_busy(False)
+
+    def _begin_animation(
+        self,
+        target: PreviewFrame,
+        operation_visible: Bounds | None,
+    ) -> None:
+        """Animate toward one exact simulator tick without mutating either frame."""
+
+        source = self.frame
+        if source is None:
+            self._set_busy(False)
+            self.frame = target
+            self._render_frame()
+            self._update_stats()
+            self._after_frame_committed(operation_visible)
+            return
+
+        self._cancel_animation_timer()
+        self._animation_from_frame = source
+        self._animation_to_frame = target
+        self._animation_progress = 0.0
+        self._animation_last_time = time.monotonic()
+        self._animation_visible = operation_visible
+        # Rendering progress zero first is important: receiving a worker result
+        # must never visually snap a cell to its next exact grid coordinate.
+        self._render_frame()
+        self._schedule_animation_frame()
+
+    def _schedule_animation_frame(self) -> None:
+        if (
+            not self._active
+            or self._animation_to_frame is None
+            or self._animation_after_id is not None
+        ):
+            return
+        self._animation_after_id = self.after(
+            self.ANIMATION_FRAME_MS,
+            self._animation_frame,
+        )
+
+    def _animation_frame(self) -> None:
+        self._animation_after_id = None
+        if not self._active or self._animation_to_frame is None:
+            return
+
+        now = time.monotonic()
+        last_time = self._animation_last_time
+        self._animation_last_time = now
+        elapsed = 0.0 if last_time is None else max(0.0, now - last_time)
+        speed = float(self.speed_var.get().removesuffix("x"))
+        duration = max(0.001, self.BASE_TICK_MS / 1000.0 / speed)
+        self._animation_progress = min(
+            1.0,
+            self._animation_progress + elapsed / duration,
+        )
+        self._render_frame()
+        if self._animation_progress >= 1.0:
+            self._finish_animation()
+        else:
+            self._schedule_animation_frame()
+
+    def _finish_animation(self) -> None:
+        target = self._animation_to_frame
+        operation_visible = self._animation_visible
+        if target is None:
+            return
+        self.frame = target
+        self._clear_animation()
+        self._set_busy(False)
+        self._render_frame()
+        self._update_stats()
+        self._after_frame_committed(operation_visible)
+
+    def _after_frame_committed(
+        self,
+        operation_visible: Bounds | None,
+    ) -> None:
+        frame = self.frame
+        simulator = self.simulator
+        if frame is None or simulator is None or not self._active:
+            return
+        current_visible = self._simulation_visible_bounds()
+        if current_visible != operation_visible:
+            self._request_snapshot()
+        elif self._playing:
+            self._schedule_play(0)
+
+    def _clear_animation(self) -> None:
+        self._cancel_animation_timer()
+        self._animation_from_frame = None
+        self._animation_to_frame = None
+        self._animation_progress = 0.0
+        self._animation_last_time = None
+        self._animation_visible = None
+
+    def _cancel_animation_timer(self) -> None:
+        if self._animation_after_id is not None:
+            try:
+                self.after_cancel(self._animation_after_id)
+            except tk.TclError:
+                pass
+            self._animation_after_id = None
 
     def _set_busy(self, busy: bool) -> None:
         if self.simulator is None:
@@ -627,7 +902,7 @@ class PrinterPreviewView(tk.Frame):
             width / 2 - (bounds.min_x + bounds.max_x + 1) * self._scale / 2
         )
         self._offset_y = (
-            height / 2 - (bounds.min_y + bounds.max_y + 1) * self._scale / 2
+            height / 2 + (bounds.min_y + bounds.max_y + 1) * self._scale / 2
         )
         self._render_frame()
 
@@ -643,10 +918,10 @@ class PrinterPreviewView(tk.Frame):
         if math.isclose(new_scale, old_scale):
             return
         world_x = (screen_x - self._offset_x) / old_scale
-        world_y = (screen_y - self._offset_y) / old_scale
+        world_y = (self._offset_y - screen_y) / old_scale
         self._scale = new_scale
         self._offset_x = screen_x - world_x * new_scale
-        self._offset_y = screen_y - world_y * new_scale
+        self._offset_y = screen_y + world_y * new_scale
         self._view_changed()
 
     def _on_mousewheel(self, event: tk.Event) -> str:
@@ -686,8 +961,15 @@ class PrinterPreviewView(tk.Frame):
         self._render_frame()
 
     def _view_changed(self) -> None:
+        # Keep LOD state in sync immediately even while an exact step is being
+        # animated. A fresh cropped simulator snapshot is requested once that
+        # transition reaches its immutable target frame.
+        self._simulation_visible_bounds()
         self._render_frame()
-        if self._operation_thread is None:
+        if (
+            self._operation_thread is None
+            and self._animation_to_frame is None
+        ):
             self._request_snapshot()
 
     def _visible_bounds(self) -> Bounds:
@@ -696,9 +978,11 @@ class PrinterPreviewView(tk.Frame):
         margin = 2
         return Bounds(
             math.floor(-self._offset_x / self._scale) - margin,
-            math.floor(-self._offset_y / self._scale) - margin,
+            math.floor(
+                (self._offset_y - height) / self._scale
+            ) - margin,
             math.ceil((width - self._offset_x) / self._scale) + margin,
-            math.ceil((height - self._offset_y) / self._scale) + margin,
+            math.ceil(self._offset_y / self._scale) + margin,
         )
 
     def _simulation_visible_bounds(self) -> Bounds:
@@ -713,7 +997,7 @@ class PrinterPreviewView(tk.Frame):
         return visible
 
     def _world_to_screen(self, x: float, y: float) -> tuple[float, float]:
-        return self._offset_x + x * self._scale, self._offset_y + y * self._scale
+        return self._offset_x + x * self._scale, self._offset_y - y * self._scale
 
     def _render_frame(self) -> None:
         if not self.winfo_exists():
@@ -724,12 +1008,47 @@ class PrinterPreviewView(tk.Frame):
         if simulator is None:
             return
         self._draw_bounds(simulator.initial_machine_bounds, self.CYAN, "Machine")
-        self._draw_bounds(simulator.output_bounds, self.YELLOW, "Printed output")
+        self._draw_bounds(
+            simulator.drawing_output_bounds,
+            self.YELLOW,
+            "Drawing output",
+        )
+        if simulator.reset_output_bounds is not None:
+            self._draw_bounds(
+                simulator.reset_output_bounds,
+                self.GREEN,
+                "Reset blocks",
+            )
 
         frame = self.frame
-        if frame is not None and not self._lod_hidden:
-            for cell in frame.cells:
+        animation_from = self._animation_from_frame
+        animation_to = self._animation_to_frame
+        if animation_from is not None and animation_to is not None:
+            rendered_cells: tuple[PreviewCell | _RenderedCell, ...] = _interpolate_cells(
+                animation_from,
+                animation_to,
+                self._animation_progress,
+            )
+        elif frame is not None:
+            rendered_cells = frame.cells
+        else:
+            rendered_cells = ()
+        if rendered_cells and not self._lod_hidden and self._oriented_sprites:
+            for cell in rendered_cells:
                 self._draw_cell(cell)
+        elif rendered_cells and not self._lod_hidden:
+            self.canvas.create_text(
+                self.canvas.winfo_width() / 2,
+                self.canvas.winfo_height() / 2,
+                text=(
+                    "The actual CMMM icons are not installed yet.\n"
+                    "Launch Cell Machine Mystic Mod once, then reopen Preview."
+                ),
+                fill=self.YELLOW,
+                justify="center",
+                font=("Segoe UI Semibold", 11),
+                tags="world",
+            )
         elif self._lod_hidden:
             self.canvas.create_text(
                 self.canvas.winfo_width() / 2,
@@ -771,19 +1090,21 @@ class PrinterPreviewView(tk.Frame):
     def _draw_bounds(self, bounds: Bounds, color: str, label: str) -> None:
         x1, y1 = self._world_to_screen(bounds.min_x, bounds.min_y)
         x2, y2 = self._world_to_screen(bounds.max_x + 1, bounds.max_y + 1)
+        left, right = sorted((x1, x2))
+        top, bottom = sorted((y1, y2))
         self.canvas.create_rectangle(
-            x1,
-            y1,
-            x2,
-            y2,
+            left,
+            top,
+            right,
+            bottom,
             outline=color,
             width=3,
             tags="world",
         )
         if self._scale >= 2:
             self.canvas.create_text(
-                x1 + 5,
-                y1 - 6,
+                left + 5,
+                top - 6,
                 text=label,
                 anchor="sw",
                 fill=color,
@@ -791,47 +1112,20 @@ class PrinterPreviewView(tk.Frame):
                 tags="world",
             )
 
-    def _draw_cell(self, cell: PreviewCell) -> None:
-        x1, y1 = self._world_to_screen(cell.x, cell.y)
-        x2, y2 = self._world_to_screen(cell.x + 1, cell.y + 1)
-        inset = max(0.35, min(1.8, self._scale * 0.08))
-        color = self.CELL_COLORS.get(cell.cell_type, "#FFFFFF")
-        self.canvas.create_rectangle(
-            x1 + inset,
-            y1 + inset,
-            x2 - inset,
-            y2 - inset,
-            fill=color,
-            outline="#EAF2F8" if self._scale >= 10 else color,
-            width=1,
-            tags="world",
-        )
-        if self._scale < 8:
+    def _draw_cell(self, cell: PreviewCell | _RenderedCell) -> None:
+        sprite = self._scaled_sprite(cell.cell_type, cell.direction)
+        if sprite is None:
             return
-        center_x = (x1 + x2) / 2
-        center_y = (y1 + y2) / 2
-        dx, dy = self.DIRECTIONS[cell.direction]
-        radius = self._scale * 0.27
-        self.canvas.create_line(
-            center_x - dx * radius * 0.55,
-            center_y - dy * radius * 0.55,
-            center_x + dx * radius,
-            center_y + dy * radius,
-            fill="#FFFFFF",
-            width=max(1, int(self._scale / 9)),
-            arrow="last",
-            arrowshape=(max(4, self._scale * 0.22), max(5, self._scale * 0.28), max(2, self._scale * 0.1)),
-            tags="world",
+        center_x, center_y = self._world_to_screen(
+            cell.x + 0.5,
+            cell.y + 0.5,
         )
-        if self._scale >= 20:
-            self.canvas.create_text(
-                center_x,
-                y2 - self._scale * 0.16,
-                text=self.CELL_LABELS.get(cell.cell_type, str(cell.cell_type)),
-                fill="#FFFFFF",
-                font=("Segoe UI Semibold", max(6, int(self._scale * 0.22))),
-                tags="world",
-            )
+        self.canvas.create_image(
+            center_x,
+            center_y,
+            image=sprite,
+            tags=("world", "cell-sprite", f"cell-type-{cell.cell_type}"),
+        )
 
     def _update_stats(self) -> None:
         frame = self.frame
@@ -854,5 +1148,5 @@ class PrinterPreviewView(tk.Frame):
 
     def _on_motion(self, event: tk.Event) -> None:
         world_x = math.floor((event.x - self._offset_x) / self._scale)
-        world_y = math.floor((event.y - self._offset_y) / self._scale)
+        world_y = math.floor((self._offset_y - event.y) / self._scale)
         self.cursor_var.set(f"Cell {world_x:,}, {world_y:,}")

@@ -19,7 +19,9 @@ from cmmm_printer_studio.printer import (
     generate_level,
 )
 from cmmm_printer_studio.printer_preview import (
+    CELL_TYPE_NAMES,
     PreviewCancelled,
+    PreviewCell,
     PrinterPreviewSimulator,
 )
 
@@ -62,10 +64,65 @@ def reference_state(simulator: ExactCmmmSimulation) -> tuple[
 
 
 class PrinterPreviewTests(unittest.TestCase):
+    def test_cell_names_match_the_real_cmmm_type_order(self) -> None:
+        self.assertEqual(
+            CELL_TYPE_NAMES,
+            (
+                "generator",
+                "rotator_clockwise",
+                "rotator_counterclockwise",
+                "mover",
+                "slider",
+                "push",
+                "wall",
+                "enemy",
+                "trash",
+            ),
+        )
+        self.assertEqual(
+            tuple(PreviewCell(index, index, 0, 0, 0).kind for index in range(9)),
+            CELL_TYPE_NAMES,
+        )
+
     def test_initial_frame_is_immutable_and_matches_generated_level(self) -> None:
         plan = create_plan(snapshot_from_rows(["101", "010"]), 2)
         simulator = PrinterPreviewSimulator.from_plan(plan)
         frame = simulator.snapshot()
+        self.assertEqual(
+            simulator.drawing_output_bounds,
+            Bounds(
+                plan.output_start_x,
+                plan.output_first_y,
+                plan.output_start_x + plan.drawing_width - 1,
+                plan.output_first_y + plan.drawing_height - 1,
+            ),
+        )
+        self.assertEqual(
+            simulator.reset_output_bounds,
+            Bounds(
+                plan.output_start_x + plan.drawing_width,
+                plan.output_first_y,
+                plan.output_start_x + plan.logical_period - 1,
+                plan.output_first_y + plan.drawing_height - 1,
+            ),
+        )
+        self.assertEqual(
+            simulator.output_bounds,
+            Bounds(
+                simulator.drawing_output_bounds.min_x,
+                simulator.drawing_output_bounds.min_y,
+                simulator.reset_output_bounds.max_x,
+                simulator.reset_output_bounds.max_y,
+            ),
+        )
+        without_reset = PrinterPreviewSimulator.from_plan(
+            create_plan(snapshot_from_rows(["101", "010"]), 0)
+        )
+        self.assertIsNone(without_reset.reset_output_bounds)
+        self.assertEqual(
+            without_reset.output_bounds,
+            without_reset.drawing_output_bounds,
+        )
         width, height, values = decode_v3(simulator.generated_level.code)
         expected = tuple(
             sorted(

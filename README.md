@@ -20,7 +20,7 @@ the source is here too so you can check it yourself
 
 ## status
 
-current version `1.4.6 Beta`
+current version `1.4.7 Beta`
 
 still working on speed for huge printers and fixing stuff
 
@@ -45,6 +45,14 @@ generate cmmm level code
 switch between smaller laggier and less laggy larger printer designs
 
 open a full printer preview and watch the machine print tick by tick
+
+printer preview uses the actual original icons from your installed cmmm game
+
+printer blocks move smoothly and keep running after the first print
+
+preview text and printers face the same way as they do in cmmm
+
+yellow preview output is the drawing and green output is reset space
 
 smooth continuous WASD movement with live Ctrl speed changes
 
@@ -131,6 +139,8 @@ no extra runtime packages
 [MIT License](LICENSE)
 
 not official or connected to the cmmm developers
+
+cmmm icons are not included the preview reads them from your own cmmm install
 
 ## creator
 
