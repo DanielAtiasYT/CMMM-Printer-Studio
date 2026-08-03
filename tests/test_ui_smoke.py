@@ -25,6 +25,11 @@ from cmmm_printer_studio.printer import (
     create_plan,
     generate_level,
 )
+from cmmm_printer_studio.schematic_dialogs import (
+    SchematicNameDialog,
+    SchematicsDialog,
+)
+from cmmm_printer_studio.schematics import Schematic, SchematicValidationError
 from cmmm_printer_studio.settings import (
     SELECTION_KEEP_HIDDEN,
     AppSettings,
@@ -180,6 +185,7 @@ class TkSmokeTests(unittest.TestCase):
             "Smaller, Laggier",
             "PREVIEW PRINTER",
             "LAG HEAT MAP  (10s)",
+            "SCHEMATICS",
             "Settings",
             "Information for nerds.",
         }
@@ -223,6 +229,247 @@ class TkSmokeTests(unittest.TestCase):
             sorted(name for name in vars(app) if name.startswith("stat_")),
             ["stat_printer_size"],
         )
+
+    def test_schematic_save_gate_requires_selector_and_nonempty_clipboard(
+        self,
+    ) -> None:
+        app = self.make_app()
+        with (
+            patch("cmmm_printer_studio.app.load_schematics", return_value=()),
+            patch.object(SchematicsDialog, "show") as show,
+        ):
+            app.show_schematics()
+            self.assertFalse(show.call_args.kwargs["can_save"])
+
+            app.select_tool("select")
+            app.show_schematics()
+            self.assertFalse(show.call_args.kwargs["can_save"])
+
+            app.canvas.selection = Bounds(0, 0, 3, 2)
+            app.show_schematics()
+            self.assertFalse(show.call_args.kwargs["can_save"])
+
+            self.add_pixels(app, {(1, 1)})
+            app.canvas.copy_selection()
+            app.show_schematics()
+            self.assertTrue(show.call_args.kwargs["can_save"])
+            self.assertEqual(
+                show.call_args.kwargs["clipboard"],
+                SelectionClipboard(4, 3, ((1, 1),)),
+            )
+
+            app.select_tool("draw")
+            app.show_schematics()
+            self.assertFalse(show.call_args.kwargs["can_save"])
+
+            app.select_tool("select")
+            app.show_schematics()
+            self.assertTrue(show.call_args.kwargs["can_save"])
+
+    def test_corrupt_schematic_library_never_opens_as_writable_empty(
+        self,
+    ) -> None:
+        app = self.make_app()
+        with (
+            patch(
+                "cmmm_printer_studio.app.load_schematics",
+                side_effect=SchematicValidationError("damaged library"),
+            ),
+            patch.object(SchematicsDialog, "show") as show,
+            patch("cmmm_printer_studio.app.messagebox.showerror") as error,
+        ):
+            app.show_schematics()
+        show.assert_not_called()
+        error.assert_called_once()
+        self.assertIn("damaged library", str(error.call_args))
+
+    def test_saving_schematic_preserves_exact_clipboard_and_project_state(
+        self,
+    ) -> None:
+        app = self.make_app()
+        self.add_pixels(app, {(20, 20)}, label="existing drawing")
+        app._mark_saved()
+        app.select_tool("select")
+        clipboard = SelectionClipboard(
+            width=5,
+            height=4,
+            pixels=((1, 1), (4, 3)),
+        )
+        app.canvas.load_selection_clipboard(
+            clipboard.width,
+            clipboard.height,
+            clipboard.pixels,
+        )
+        before_pixels = set(app.bitmap.iter_pixels())
+        before_undo = app.history.can_undo
+        before_dirty = app.dirty
+
+        with patch(
+            "cmmm_printer_studio.app.update_schematic_library",
+            side_effect=lambda schematic, **_kwargs: (schematic,),
+        ) as save:
+            result = app._save_schematic_clipboard(
+                "  Half Adder  ",
+                clipboard,
+                replace_existing=False,
+            )
+
+        self.assertEqual(
+            result,
+            (
+                Schematic(
+                    "Half Adder",
+                    5,
+                    4,
+                    ((1, 1), (4, 3)),
+                ),
+            ),
+        )
+        save.assert_called_once_with(
+            result[0],
+            replace_existing=False,
+        )
+        self.assertEqual(set(app.bitmap.iter_pixels()), before_pixels)
+        self.assertEqual(app.history.can_undo, before_undo)
+        self.assertEqual(app.dirty, before_dirty)
+
+    def test_pen_mode_cannot_save_an_existing_selection_clipboard(self) -> None:
+        app = self.make_app()
+        app.canvas.load_selection_clipboard(2, 2, ((1, 1),))
+        clipboard = app.canvas.selection_clipboard
+        self.assertIsNotNone(clipboard)
+        with patch(
+            "cmmm_printer_studio.app.update_schematic_library"
+        ) as save:
+            result = app._save_schematic_clipboard(
+                "Blocked",
+                clipboard,
+                replace_existing=False,
+            )
+        self.assertIsNone(result)
+        save.assert_not_called()
+
+    def test_copying_schematic_restores_clipboard_without_placing_it(self) -> None:
+        app = self.make_app()
+        self.add_pixels(app, {(7, 9)}, label="existing drawing")
+        app._mark_saved()
+        app.select_tool("select")
+        app.canvas.load_selection_clipboard(1, 1, ((0, 0),))
+        self.assertTrue(app.canvas.begin_paste())
+        before_pixels = set(app.bitmap.iter_pixels())
+        before_undo = app.history.can_undo
+        before_dirty = app.dirty
+        schematic = Schematic(
+            "Wide frame",
+            6,
+            4,
+            ((1, 0), (5, 3)),
+        )
+
+        app._copy_schematic_to_clipboard(schematic)
+
+        self.assertEqual(app.canvas.tool, "select")
+        self.assertEqual(
+            app.canvas.selection_clipboard,
+            SelectionClipboard(6, 4, ((1, 0), (5, 3))),
+        )
+        self.assertIsNone(app.canvas.placement_mode)
+        self.assertEqual(set(app.bitmap.iter_pixels()), before_pixels)
+        self.assertEqual(app.history.can_undo, before_undo)
+        self.assertEqual(app.dirty, before_dirty)
+        self.assertIn("press Paste", app.state_var.get())
+
+    def test_schematics_dialog_scrolls_saves_and_copies_selected_row(
+        self,
+    ) -> None:
+        self.root.deiconify()
+        self.root.update_idletasks()
+        initial = tuple(
+            Schematic(f"Build {index:03d}", 3, 2, ((index % 3, 1),))
+            for index in range(75)
+        )
+        copied: list[Schematic] = []
+        saved: list[tuple[str, bool]] = []
+
+        def on_save(name: str, replace_existing: bool) -> tuple[Schematic, ...]:
+            saved.append((name, replace_existing))
+            return initial + (Schematic(name, 4, 3, ((3, 2),)),)
+
+        dialog = SchematicsDialog(
+            self.root,
+            initial,
+            clipboard=SelectionClipboard(4, 3, ((3, 2),)),
+            can_save=True,
+            on_save=on_save,
+            on_copy=copied.append,
+        )
+        try:
+            dialog.geometry("560x470")
+            dialog.update()
+            self.assertEqual(len(dialog.schematic_tree.get_children()), 75)
+            self.assertEqual(
+                str(dialog.save_clipboard_button["state"]),
+                "normal",
+            )
+            self.assertTrue(dialog.schematic_tree.bind("<Return>"))
+            for button in (dialog.close_button, dialog.copy_button):
+                x, y, width, height = box_relative_to(button, dialog)
+                self.assertGreater(width, 1)
+                self.assertGreater(height, 1)
+                self.assertGreaterEqual(height, button.winfo_reqheight())
+                self.assertGreaterEqual(x, 0)
+                self.assertGreaterEqual(y, 0)
+                self.assertLessEqual(x + width, dialog.winfo_width())
+                self.assertLessEqual(y + height, dialog.winfo_height())
+            dialog.schematic_tree.yview_moveto(1.0)
+            last = dialog.schematic_tree.get_children()[-1]
+            dialog.schematic_tree.selection_set(last)
+            dialog.schematic_tree.focus(last)
+            dialog.schematic_tree.see(last)
+            dialog._selection_changed()
+            self.assertEqual(str(dialog.copy_button["state"]), "normal")
+
+            with patch.object(SchematicNameDialog, "ask", return_value="Carry Bit"):
+                dialog._save_current()
+            self.assertEqual(saved, [("Carry Bit", False)])
+            self.assertEqual(len(dialog.schematic_tree.get_children()), 76)
+            selected = dialog.schematic_tree.selection()
+            self.assertTrue(selected)
+            self.assertEqual(
+                dialog.schematic_tree.item(selected[0], "values")[0],
+                "Carry Bit",
+            )
+
+            dialog._copy_selected()
+            self.assertEqual(copied[-1].name, "Carry Bit")
+            self.assertFalse(dialog.winfo_exists())
+        finally:
+            if dialog.winfo_exists():
+                dialog.destroy()
+
+    def test_schematics_dialog_disables_save_with_clipboard_in_pen_mode(
+        self,
+    ) -> None:
+        dialog = SchematicsDialog(
+            self.root,
+            (),
+            clipboard=SelectionClipboard(2, 2, ((0, 0),)),
+            can_save=False,
+            on_save=lambda _name, _replace: (),
+            on_copy=lambda _schematic: None,
+        )
+        try:
+            self.assertEqual(
+                str(dialog.save_clipboard_button["state"]),
+                "disabled",
+            )
+            self.assertNotEqual(
+                str(dialog.save_clipboard_button["background"]).lower(),
+                "#ffd84a",
+            )
+            self.assertIn("Selector", dialog.save_hint_var.get())
+        finally:
+            dialog.destroy()
 
     def test_printer_design_toggle_persists_rebuilds_and_stays_saved(self) -> None:
         app = self.make_app()

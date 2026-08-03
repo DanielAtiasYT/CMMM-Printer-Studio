@@ -12,7 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
-from .canvas_view import InfiniteCanvas
+from .canvas_view import InfiniteCanvas, SelectionClipboard
 from .dialogs import (
     AboutDialog,
     NerdInfoDialog,
@@ -36,6 +36,14 @@ from .project_io import (
     ProjectData,
     load_project,
     save_project,
+)
+from .schematic_dialogs import SchematicsDialog
+from .schematics import (
+    DuplicateSchematicNameError,
+    Schematic,
+    SchematicValidationError,
+    load_schematics,
+    update_schematic_library,
 )
 from .settings import (
     PRINTER_DESIGN_OPTIONS,
@@ -524,7 +532,24 @@ class PrinterStudioApp:
 
         content = tk.Frame(side, background=self.PANEL, padx=16, pady=8)
         content.pack(side="top", fill="both", expand=True)
-        self._section_title(content, "Printer")
+        printer_header = tk.Frame(content, background=self.PANEL)
+        printer_header.pack(fill="x", pady=(8, 5))
+        tk.Label(
+            printer_header,
+            text="PRINTER",
+            anchor="w",
+            background=self.PANEL,
+            foreground=self.CYAN,
+            font=("Segoe UI Semibold", 10),
+        ).pack(side="left")
+        self.schematics_button = self._button(
+            printer_header,
+            "SCHEMATICS",
+            self.show_schematics,
+            padx=10,
+            pady=4,
+        )
+        self.schematics_button.pack(side="right")
         setting_row = tk.Frame(content, background=self.PANEL)
         setting_row.pack(fill="x")
         tk.Label(
@@ -1664,6 +1689,105 @@ class PrinterStudioApp:
             f"{count:,} blocks; click its destination"
         )
         self._refresh_selection_toolbar()
+
+    def show_schematics(self) -> None:
+        """Open the global library without changing the current project."""
+
+        if self.active_view != "editor":
+            return
+        clipboard = self.canvas.selection_clipboard
+        can_save = self.canvas.tool == "select" and self.canvas.clipboard_available
+
+        def save_clipboard(
+            name: str,
+            replace_existing: bool,
+        ) -> tuple[Schematic, ...] | None:
+            return self._save_schematic_clipboard(
+                name,
+                clipboard,
+                replace_existing=replace_existing,
+            )
+
+        try:
+            schematics = load_schematics()
+        except (OSError, SchematicValidationError) as error:
+            messagebox.showerror(
+                "Could not open schematics",
+                str(error),
+                parent=self.root,
+            )
+            return
+        SchematicsDialog.show(
+            self.root,
+            schematics,
+            clipboard=clipboard,
+            can_save=can_save,
+            on_save=save_clipboard,
+            on_copy=self._copy_schematic_to_clipboard,
+        )
+
+    def _save_schematic_clipboard(
+        self,
+        name: str,
+        clipboard: SelectionClipboard | None,
+        *,
+        replace_existing: bool,
+    ) -> tuple[Schematic, ...] | None:
+        if (
+            self.canvas.tool != "select"
+            or clipboard is None
+            or not clipboard.pixels
+        ):
+            self.state_var.set(
+                "Use Selector [2] and copy a nonempty selection before saving."
+            )
+            return None
+        try:
+            schematic = Schematic(
+                name=name,
+                width=clipboard.width,
+                height=clipboard.height,
+                pixels=clipboard.pixels,
+            )
+            saved = update_schematic_library(
+                schematic,
+                replace_existing=replace_existing,
+            )
+        except DuplicateSchematicNameError as error:
+            messagebox.showerror(
+                "Schematic name already exists",
+                str(error),
+                parent=self.root,
+            )
+            return None
+        except (OSError, SchematicValidationError) as error:
+            messagebox.showerror(
+                "Could not save schematic",
+                str(error),
+                parent=self.root,
+            )
+            return None
+        self.state_var.set(
+            f'Saved schematic "{schematic.name}" — '
+            f"{schematic.width:,} × {schematic.height:,}, "
+            f"{schematic.block_count:,} blocks"
+        )
+        return saved
+
+    def _copy_schematic_to_clipboard(self, schematic: Schematic) -> None:
+        self.select_tool("select")
+        count = self.canvas.load_selection_clipboard(
+            schematic.width,
+            schematic.height,
+            schematic.pixels,
+        )
+        self.state_var.set(
+            f'Schematic "{schematic.name}" copied — '
+            f"{schematic.width:,} × {schematic.height:,}, "
+            f"{count:,} blocks; press Paste"
+        )
+        self._refresh_selection_toolbar()
+        self.root.after_idle(self.canvas.focus_set)
 
     def show_nerd_info(self) -> None:
         dialog = self._nerd_dialog

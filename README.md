@@ -20,7 +20,7 @@ the source is here too so you can check it yourself
 
 ## status
 
-current version `1.5.0 Beta`
+current version `1.5.1 Beta`
 
 still working on speed for huge printers and fixing stuff
 
@@ -31,6 +31,8 @@ huge grid with pan and zoom
 pen and selector
 
 copy paste move delete rotate and flip
+
+save selection clipboards as named schematics and copy them back later
 
 four text fonts
 
