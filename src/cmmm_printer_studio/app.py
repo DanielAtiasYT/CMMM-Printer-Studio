@@ -2138,9 +2138,7 @@ class PrinterStudioApp:
         self.state_var.set(
             f"Copied {self.generated.code_characters:,} CMMM code characters"
         )
-        self.code_message_var.set(
-            "COPIED — paste into CMMM with Ctrl+V."
-        )
+        self.code_message_var.set("COPIED")
         self.code_characters_var.set(
             f"Code characters: {self.generated.code_characters:,}"
         )

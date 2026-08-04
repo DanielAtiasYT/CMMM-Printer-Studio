@@ -20,7 +20,7 @@ the source is here too so you can check it yourself
 
 ## status
 
-current version `1.5.1 Beta`
+current version `1.5.2 Beta`
 
 still working on speed for huge printers and fixing stuff
 

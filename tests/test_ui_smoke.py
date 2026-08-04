@@ -1748,6 +1748,27 @@ class TkSmokeTests(unittest.TestCase):
         self.assertEqual(str(app.copy_button["state"]), "disabled")
         self.assertNotIn(f"{len(generated.code):,}", app.code_characters_var.get())
 
+    def test_copy_code_confirmation_only_says_copied(self) -> None:
+        app = self.make_app()
+        self.add_pixels(app, {(0, 0)})
+        app._refresh_plan()
+        assert app.current_plan is not None
+        generated = generate_level(app.current_plan)
+        app.generated = generated
+
+        with (
+            patch.object(self.root, "clipboard_clear") as clipboard_clear,
+            patch.object(self.root, "clipboard_append") as clipboard_append,
+            patch.object(self.root, "update") as update,
+        ):
+            app.copy_code()
+
+        clipboard_clear.assert_called_once_with()
+        clipboard_append.assert_called_once_with(generated.code)
+        update.assert_called_once_with()
+        self.assertEqual(app.code_message_var.get(), "COPIED")
+        self.assertNotIn("Ctrl+V", app.code_message_var.get())
+
     def test_nerd_info_dialog_reports_and_clears_detailed_data(self) -> None:
         plan = create_plan(
             snapshot_from_rows(["10101", "01010", "11100"]),
